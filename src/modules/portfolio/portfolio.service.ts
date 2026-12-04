@@ -3,9 +3,11 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { MediaService } from '../media/media.service';
+import { UserBlocksService } from '../user-blocks/user-blocks.service';
 import {
   CreatePortfolioProjectDto,
   ReorderPortfolioDto,
@@ -27,6 +29,7 @@ export class PortfolioService {
     @Inject(PORTFOLIO_REPOSITORY)
     private readonly portfolio: PortfolioRepository,
     private readonly mediaService: MediaService,
+    @Optional() private readonly blocks?: UserBlocksService,
   ) {}
 
   async listMine(userId: string): Promise<PortfolioProjectResponseDto[]> {
@@ -34,7 +37,13 @@ export class PortfolioService {
     return this.mapMany(projects);
   }
 
-  async listByUser(userId: string): Promise<PortfolioProjectResponseDto[]> {
+  async listByUser(
+    userId: string,
+    viewerId?: string,
+  ): Promise<PortfolioProjectResponseDto[]> {
+    if (viewerId && viewerId !== userId && (await this.blocks?.isBlocked(viewerId, userId))) {
+      throw new NotFoundException('Portfolio not found');
+    }
     const projects = await this.portfolio.listByUser(userId);
     return this.mapMany(projects);
   }

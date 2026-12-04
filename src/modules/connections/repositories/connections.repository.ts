@@ -99,12 +99,14 @@ export type PublicConnectionUser = {
 };
 
 export type SubmitRequestResult =
+  | { kind: 'blocked' }
   | { kind: 'conflict'; message: string }
   | { kind: 'ok'; request: ConnectionRequestWithUsers };
 
 export type AcceptPendingResult =
   | { kind: 'not_found' }
   | { kind: 'forbidden' }
+  | { kind: 'blocked' }
   | { kind: 'conflict'; message: string }
   | { kind: 'ok'; connection: ConnectionWithUsers; notify: boolean };
 

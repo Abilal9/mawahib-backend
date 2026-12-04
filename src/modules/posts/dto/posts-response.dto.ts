@@ -17,6 +17,8 @@ export class FeedAuthorDto {
   isVerified!: boolean;
   locationCity!: string | null;
   locationCountry!: string | null;
+  /** False when the viewer must not open this person's profile. Omitted means yes. */
+  profileNavigable?: boolean;
 }
 
 export class FeedRelationshipDto {
@@ -52,6 +54,8 @@ export class FeedPostDto {
   updatedAt!: string;
   /** Present on saved-list items. Save time, not post creation time. */
   savedAt?: string;
+  /** Saved row kept without the restricted description or media. */
+  unavailable?: boolean;
 }
 
 export class FeedPageDto {

@@ -376,10 +376,11 @@ export class UserReviewsController {
 
   @Get(':userId/reviews')
   list(
+    @CurrentUser() user: JwtPayload,
     @Param('userId', ParseUUIDPipe) userId: string,
     @Query() query: ListReceivedReviewsQueryDto,
   ): Promise<UserReviewsPageDto> {
-    return this.marketplace.listReviewsForUser(userId, query);
+    return this.marketplace.listReviewsForUser(userId, query, user.sub);
   }
 }
 

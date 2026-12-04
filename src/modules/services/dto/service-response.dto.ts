@@ -55,6 +55,8 @@ export class ServiceOfferingResponseDto {
   ownerIsVerified?: boolean;
   isSaved?: boolean;
   savedAt?: string;
+  /** Saved row kept without the restricted description or media. */
+  unavailable?: boolean;
   createdAt!: string;
   updatedAt!: string;
 

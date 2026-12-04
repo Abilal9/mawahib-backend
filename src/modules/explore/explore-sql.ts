@@ -22,6 +22,7 @@ export function talentWhere(input: {
   categoryIds?: string[];
   /** Canonical skills resolved from `q`. Eligibility only, and only inside the text OR. */
   searchSkillIds?: string[];
+  excludeUserIds?: string[];
 }): Prisma.Sql {
   const clauses: Prisma.Sql[] = [
     Prisma.sql`u.deleted_at IS NULL`,
@@ -77,6 +78,9 @@ export function talentWhere(input: {
         AND sk.is_active = true
         AND sk.category_id IN (${uuidIn(input.categoryIds)})
     )`);
+  }
+  if (input.excludeUserIds?.length) {
+    clauses.push(Prisma.sql`u.id NOT IN (${uuidIn(input.excludeUserIds)})`);
   }
   return Prisma.join(clauses, ' AND ');
 }
@@ -168,6 +172,7 @@ export function serviceWhere(input: {
   categoryIds?: string[];
   /** Canonical skills resolved from `q`. Eligibility only, and only inside the text OR. */
   searchSkillIds?: string[];
+  excludeUserIds?: string[];
 }): Prisma.Sql {
   const clauses: Prisma.Sql[] = [
     Prisma.sql`so.deleted_at IS NULL`,
@@ -202,6 +207,9 @@ export function serviceWhere(input: {
     clauses.push(
       Prisma.sql`so.category_id IN (${uuidIn(input.categoryIds)})`,
     );
+  }
+  if (input.excludeUserIds?.length) {
+    clauses.push(Prisma.sql`u.id NOT IN (${uuidIn(input.excludeUserIds)})`);
   }
   return Prisma.join(clauses, ' AND ');
 }

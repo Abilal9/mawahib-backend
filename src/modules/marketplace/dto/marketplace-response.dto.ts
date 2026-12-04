@@ -74,6 +74,8 @@ export class JobListingResponseDto {
   isSaved?: boolean;
   /** Save time. Present on saved-job items. */
   savedAt?: string;
+  /** Saved row kept without the restricted description. */
+  unavailable?: boolean;
 
   static fromEntity(entity: JobListingWithPoster): JobListingResponseDto {
     const dto = new JobListingResponseDto();

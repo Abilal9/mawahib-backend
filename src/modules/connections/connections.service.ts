@@ -6,10 +6,12 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { NotificationType, Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { MessagingService } from '../messaging/messaging.service';
+import { UserBlocksService } from '../user-blocks/user-blocks.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import {
   USER_REPOSITORY,
@@ -43,6 +45,7 @@ export class ConnectionsService {
     private readonly users: UserRepository,
     private readonly messaging: MessagingService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly blocks?: UserBlocksService,
   ) {}
 
   async createRequest(
@@ -61,6 +64,9 @@ export class ConnectionsService {
       toUserId: dto.toUserId,
       message: dto.message?.trim() ?? '',
     });
+    if (submitted.kind === 'blocked') {
+      throw new ForbiddenException('This action is unavailable');
+    }
     if (submitted.kind === 'conflict') {
       throw new ConflictException(submitted.message);
     }
@@ -105,6 +111,9 @@ export class ConnectionsService {
     }
     if (accepted.kind === 'forbidden') {
       throw new ForbiddenException('Only the recipient can accept');
+    }
+    if (accepted.kind === 'blocked') {
+      throw new ForbiddenException('This action is unavailable');
     }
     if (accepted.kind === 'conflict') {
       throw new ConflictException(accepted.message);
@@ -187,7 +196,9 @@ export class ConnectionsService {
       throw new BadRequestException('Use your own connections list');
     }
     const target = await this.users.findById(targetUserId);
-    if (!target) throw new NotFoundException('User not found');
+    if (!target || (await this.blocks?.isBlocked(viewerId, targetUserId))) {
+      throw new NotFoundException('User not found');
+    }
 
     const [viewerPeers, targetPeers] = await Promise.all([
       this.connections.listActivePeerIds(viewerId),

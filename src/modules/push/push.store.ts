@@ -51,6 +51,8 @@ export type PushSendContext = {
   messageIsUser: boolean;
   senderDisplayName: string | null;
   senderDeleted: boolean;
+  /** True only for a connection conversation with an active block either way. */
+  socialPairBlocked?: boolean;
 };
 
 export interface PushStore {

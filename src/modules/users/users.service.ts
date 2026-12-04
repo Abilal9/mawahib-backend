@@ -6,6 +6,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { AccountStatus, AccountType, Prisma } from '@prisma/client';
@@ -19,6 +20,7 @@ import {
   normalizeProfileTitle,
 } from '../../common/profile/profile-title';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
+import { UserBlocksService } from '../user-blocks/user-blocks.service';
 import { SupabaseService } from '../../infrastructure/supabase/supabase.service';
 import { activePeerIds, countVisiblePosts } from '../posts/visible-post-count';
 import { BootstrapAuthDto, UpdateMeDto } from './dto/user.dto';
@@ -68,6 +70,7 @@ export class UsersService {
     private readonly reviews: ReviewsService,
     private readonly reviewClock: ReviewClock,
     private readonly prisma: PrismaService,
+    @Optional() private readonly blocks?: UserBlocksService,
   ) {}
 
   async getMe(identity: AuthIdentity): Promise<UserResponseDto> {
@@ -89,6 +92,9 @@ export class UsersService {
    * Prefer GET /users/:id/public; GET /users/:id returns the same DTO.
    */
   async getPublicById(userId: string, viewerId: string): Promise<PublicProfileDto> {
+    if (viewerId !== userId && (await this.blocks?.isBlocked(viewerId, userId))) {
+      throw new NotFoundException('User not found');
+    }
     const admission = await this.users.findAdmissionRow(userId);
     if (admission?.deletedAt) return PublicProfileDto.deleted(userId);
     const user = await this.requireUser(userId);

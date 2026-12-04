@@ -612,6 +612,7 @@ export class MessagingService {
               recipientId: peerId,
               actorId: userId,
               type: NotificationType.message_received,
+              social: true,
               title: senderName,
               body: 'started a conversation with you',
               payload: {

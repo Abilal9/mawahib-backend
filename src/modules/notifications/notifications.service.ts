@@ -1,4 +1,4 @@
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { NotificationType, Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import {
@@ -18,6 +18,7 @@ import {
   NOTIFICATION_REPOSITORY,
   type NotificationRepository,
 } from './repositories/notification.repository';
+import { UserBlocksService } from '../user-blocks/user-blocks.service';
 
 export interface CreateNotificationParams {
   recipientId: string;
@@ -26,6 +27,8 @@ export interface CreateNotificationParams {
   title: string;
   body?: string;
   payload?: Prisma.InputJsonValue;
+  /** Set for a connection-chat message. Work-chat notices stay deliverable. */
+  social?: boolean;
 }
 
 @Injectable()
@@ -33,11 +36,24 @@ export class NotificationsService {
   constructor(
     @Inject(NOTIFICATION_REPOSITORY)
     private readonly notifications: NotificationRepository,
+    @Optional() private readonly blocks?: UserBlocksService,
   ) {}
 
   async createNotification(
     params: CreateNotificationParams,
   ): Promise<NotificationResponseDto> {
+    if (await this.suppressSocial(params)) {
+      const skipped = new NotificationResponseDto();
+      skipped.id = '00000000-0000-0000-0000-000000000000';
+      skipped.type = params.type;
+      skipped.title = params.title;
+      skipped.body = params.body ?? '';
+      skipped.payload = params.payload ?? null;
+      skipped.readAt = null;
+      skipped.createdAt = new Date().toISOString();
+      skipped.actor = null;
+      return skipped;
+    }
     const created = await this.notifications.create({
       id: randomUUID(),
       recipientId: params.recipientId,
@@ -97,6 +113,18 @@ export class NotificationsService {
   async unreadCount(userId: string): Promise<NotificationUnreadSummaryDto> {
     const unreadCount = await this.notifications.unreadCount(userId);
     return { unreadCount };
+  }
+
+  private async suppressSocial(params: CreateNotificationParams): Promise<boolean> {
+    if (!this.blocks || !params.actorId || params.actorId === params.recipientId) return false;
+    const social =
+      params.type === NotificationType.connection_request ||
+      params.type === NotificationType.connection_accepted ||
+      params.type === NotificationType.post_liked ||
+      params.type === NotificationType.post_commented ||
+      (params.type === NotificationType.message_received && params.social === true);
+    if (!social) return false;
+    return this.blocks.isBlocked(params.actorId, params.recipientId);
   }
 
   hasWorkChatStarted(

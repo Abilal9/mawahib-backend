@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional } from '@nestjs/common';
 import { mapPool } from '../../common/map-pool';
 import { PackageTier } from '@prisma/client';
 import { MediaService } from '../media/media.service';
@@ -11,6 +11,7 @@ import {
   type ReviewSummaryPair,
 } from '../reviews/review-summary';
 import { ServicesService } from '../services/services.service';
+import { UserBlocksService } from '../user-blocks/user-blocks.service';
 import { TaxonomyFilterService } from '../taxonomy/taxonomy-filter.service';
 import {
   EXPLORE_DEFAULT_TAKE,
@@ -91,6 +92,7 @@ export class ExploreService {
     private readonly services: ServicesService,
     private readonly reviews: ReviewsService,
     private readonly reviewClock: ReviewClock,
+    @Optional() private readonly blocks?: UserBlocksService,
   ) {}
 
   async listTalents(
@@ -108,6 +110,7 @@ export class ExploreService {
       this.taxonomyFilters.assertActiveCategories(categoryIds),
     ]);
     const asOf = this.reviewClock.now();
+    const excludeUserIds = await this.blocks?.activePeerIds(viewerId);
     const filter = {
       viewerId,
       q,
@@ -117,6 +120,7 @@ export class ExploreService {
       take,
       categoryIds,
       searchSkillIds,
+      excludeUserIds,
       asOf,
     };
     const taxonomyActive = Boolean(categoryIds?.length);
@@ -130,6 +134,7 @@ export class ExploreService {
             sort,
             skip,
             take,
+            excludeUserIds,
             asOf,
           })
         : Promise.resolve([]),
@@ -171,6 +176,7 @@ export class ExploreService {
       locationCode: normalizeCode(query.locationCode),
       categoryIds,
       searchSkillIds,
+      excludeUserIds: await this.blocks?.activePeerIds(viewerId),
       skip,
       take,
       asOf,

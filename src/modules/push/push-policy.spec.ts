@@ -77,6 +77,8 @@ describe('chat push policy', () => {
     expect(recheckDelivery({ ...base, recipientSuspended: true })).toMatchObject({ reason: 'suspended' });
     expect(recheckDelivery({ ...base, recipientDeleted: true })).toMatchObject({ reason: 'deleted' });
     expect(recheckDelivery({ ...base, conversationArchived: true })).toMatchObject({ reason: 'archived' });
+    expect(recheckDelivery({ ...base, socialPairBlocked: true })).toMatchObject({ reason: 'pair_blocked' });
+    expect(recheckDelivery({ ...base, socialPairBlocked: false }).action).toBe('send');
     expect(recheckDelivery({ ...base, deviceOwnedByRecipient: false })).toMatchObject({
       reason: 'device_unavailable',
     });

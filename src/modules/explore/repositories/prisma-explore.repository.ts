@@ -52,6 +52,7 @@ export class PrismaExploreRepository implements ExploreRepository {
       includeSkillsAndServices: true,
       categoryIds: filter.categoryIds,
       searchSkillIds: filter.searchSkillIds,
+      excludeUserIds: filter.excludeUserIds,
     });
     const order = talentOrder({ sort: filter.sort, q: filter.q });
     const ratingJoin =
@@ -93,6 +94,7 @@ export class PrismaExploreRepository implements ExploreRepository {
       q,
       locationCode: filter.locationCode,
       includeSkillsAndServices: false,
+      excludeUserIds: filter.excludeUserIds,
     });
     const order = businessOrder(q);
     const rows = await this.prisma.$queryRaw<Array<{ id: string }>>`

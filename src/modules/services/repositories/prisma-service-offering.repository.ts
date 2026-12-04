@@ -2,6 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { ServiceOfferingStatus } from '@prisma/client';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { refuseNewObligation } from '../../account-deletion/deletion-obligation';
+import { assertPairOpen } from '../../user-blocks/pair-block';
 import { assertAssetAttachable } from '../../account-deletion/asset-attachment';
 import { savedServiceWhere } from '../saved-service.query';
 import { resolveCanonicalTaxonomy } from '../../taxonomy/canonical-taxonomy';
@@ -283,6 +284,7 @@ export class PrismaServiceOfferingRepository implements ServiceOfferingRepositor
       where: { id },
       select: {
         id: true,
+        userId: true,
         status: true,
         deletedAt: true,
         staffHiddenAt: true,
@@ -293,8 +295,8 @@ export class PrismaServiceOfferingRepository implements ServiceOfferingRepositor
 
   async createServiceSave(serviceId: string, userId: string): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
-      const rows = await tx.$queryRaw<Array<{ id: string }>>`
-        SELECT so.id::text AS id
+      const rows = await tx.$queryRaw<Array<{ id: string; user_id: string }>>`
+        SELECT so.id::text AS id, so.user_id::text AS user_id
         FROM service_offerings so
         JOIN users u ON u.id = so.user_id
         WHERE so.id = ${serviceId}::uuid
@@ -306,6 +308,9 @@ export class PrismaServiceOfferingRepository implements ServiceOfferingRepositor
         FOR UPDATE OF so
       `;
       if (!rows[0]) throw new NotFoundException('Service not found');
+      if (rows[0].user_id !== userId) {
+        await assertPairOpen(tx, userId, rows[0].user_id);
+      }
       await tx.serviceSave.create({ data: { serviceId, userId } });
     });
   }

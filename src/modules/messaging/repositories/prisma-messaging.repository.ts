@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConversationType, MessageKind, Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { assertAssetAttachable } from '../../account-deletion/asset-attachment';
+import { assertPairOpen } from '../../user-blocks/pair-block';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import {
   ConversationWithRelations,
@@ -544,8 +545,24 @@ export class PrismaMessagingRepository implements MessagingRepository {
       }
       return message;
     };
-    if (!outbox && !mediaAssetIds.length) return write(this.prisma);
+    const conversation = await this.prisma.conversation.findUnique({
+      where: { id: input.conversationId },
+      select: { type: true },
+    });
+    const social =
+      conversation?.type === ConversationType.connection &&
+      input.kind === MessageKind.user &&
+      Boolean(input.senderId);
+    if (!social && !outbox && !mediaAssetIds.length) return write(this.prisma);
     return this.prisma.$transaction(async (tx) => {
+      if (social && input.senderId) {
+        const participants = await tx.conversationParticipant.findMany({
+          where: { conversationId: input.conversationId },
+          select: { userId: true },
+        });
+        const peer = participants.find((row) => row.userId !== input.senderId);
+        if (peer) await assertPairOpen(tx, input.senderId, peer.userId);
+      }
       if (mediaAssetIds.length > 0) await assertAssetAttachable(tx, mediaAssetIds);
       return write(tx);
     });

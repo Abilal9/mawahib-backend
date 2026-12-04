@@ -230,6 +230,8 @@ export interface ListListingsFilter {
    * Used only inside the text OR. Not a public skill filter.
    */
   searchSkillIds?: string[];
+  /** Signed-in discovery hides people the viewer has blocked or who blocked them. */
+  excludePosterIds?: string[];
   take?: number;
   skip?: number;
 }

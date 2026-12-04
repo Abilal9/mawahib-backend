@@ -79,6 +79,7 @@ export interface ServiceOfferingRepository {
   countByUser(userId: string): Promise<number>;
   findSaveTarget(id: string): Promise<{
     id: string;
+    userId: string;
     status: ServiceOfferingStatus;
     deletedAt: Date | null;
     staffHiddenAt: Date | null;

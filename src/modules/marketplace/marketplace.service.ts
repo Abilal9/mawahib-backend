@@ -5,6 +5,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -37,6 +38,7 @@ import {
 import { MediaService } from '../media/media.service';
 import { ReviewClock } from '../reviews/review-clock';
 import { ReviewsService } from '../reviews/reviews.service';
+import { UserBlocksService } from '../user-blocks/user-blocks.service';
 import { ListReceivedReviewsQueryDto } from '../reviews/dto/list-reviews.dto';
 import { TaxonomyFilterService } from '../taxonomy/taxonomy-filter.service';
 import { MessagingService } from '../messaging/messaging.service';
@@ -154,6 +156,7 @@ export class MarketplaceService {
     private readonly taxonomyFilters: TaxonomyFilterService,
     private readonly reviews: ReviewsService,
     private readonly reviewClock: ReviewClock,
+    @Optional() private readonly blocks?: UserBlocksService,
   ) {}
 
   async createListing(
@@ -312,12 +315,14 @@ export class MarketplaceService {
       this.taxonomyFilters.resolveSearchSkillIds(q),
       this.taxonomyFilters.assertActiveCategories(query.categoryIds),
     ]);
+    const callerScoped = catalogStatusIsCallerScoped(status);
     const filter = {
       status,
       q,
       exploreTag: query.exploreTag,
       employmentType: query.employmentType,
-      posterId: catalogStatusIsCallerScoped(status) ? userId : undefined,
+      posterId: callerScoped ? userId : undefined,
+      excludePosterIds: callerScoped ? undefined : await this.blocks?.activePeerIds(userId),
       filterCategoryIds: query.categoryIds,
       searchSkillIds,
       take,
@@ -351,6 +356,12 @@ export class MarketplaceService {
   ): Promise<{ isSaved: true }> {
     const listing = await this.marketplace.findListingSaveTarget(jobId);
     if (!listing) throw new NotFoundException('Job listing not found');
+    if (
+      listing.posterId !== viewerId &&
+      (await this.blocks?.isBlocked(viewerId, listing.posterId))
+    ) {
+      throw new NotFoundException('Job listing not found');
+    }
     const hasLiveApplication = SAVED_JOB_CLOSED_FAMILY.includes(listing.status)
       ? await this.marketplace.viewerHasLiveApplication(jobId, viewerId)
       : false;
@@ -398,10 +409,22 @@ export class MarketplaceService {
     const rows = await this.marketplace.listSavedJobs(viewerId, cursor, limit + 1);
     const page = rows.slice(0, limit);
     const hasMore = rows.length > limit;
+    const blocked = new Set((await this.blocks?.activePeerIds(viewerId)) ?? []);
     const items = page.map((row) => {
       const dto = JobListingResponseDto.fromEntity(row.job);
       dto.isSaved = true;
       dto.savedAt = row.createdAt.toISOString();
+      if (blocked.has(row.job.posterId)) {
+        dto.unavailable = true;
+        dto.description = '';
+        dto.skills = [];
+        dto.salaryLabel = null;
+        dto.fixedAmount = null;
+        dto.minAmount = null;
+        dto.maxAmount = null;
+        dto.taxonomySkills = [];
+        dto.customCategory = null;
+      }
       return dto;
     });
     const last = page[page.length - 1];
@@ -1568,7 +1591,15 @@ export class MarketplaceService {
   async listReviewsForUser(
     targetUserId: string,
     query: ListReceivedReviewsQueryDto,
+    viewerId?: string,
   ): Promise<UserReviewsPageDto> {
+    if (
+      viewerId &&
+      viewerId !== targetUserId &&
+      (await this.blocks?.isBlocked(viewerId, targetUserId))
+    ) {
+      throw new NotFoundException('User not found');
+    }
     const asOf = this.reviewClock.now();
     const page = await this.reviews.listReceived({
       userId: targetUserId,
@@ -1742,6 +1773,13 @@ export class MarketplaceService {
     },
   ): Promise<boolean> {
     if (listing.posterId === viewerId) return true;
+    if (await this.blocks?.isBlocked(viewerId, listing.posterId)) {
+      const related = await this.marketplace.findApplicationByListingAndApplicant(
+        listing.id,
+        viewerId,
+      );
+      if (!related) return false;
+    }
     const ownerEligible = listing.poster?.deletedAt == null && listing.poster?.accountStatus === 'ACTIVE';
     if (!listing.staffHiddenAt && ownerEligible && listing.status === JobListingStatus.open) return true;
     if (

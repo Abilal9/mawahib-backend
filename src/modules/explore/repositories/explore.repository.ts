@@ -13,6 +13,7 @@ export interface ExploreTalentFilter {
   sort: ExploreTalentSort;
   categoryIds?: string[];
   searchSkillIds?: string[];
+  excludeUserIds?: string[];
   skip: number;
   take: number;
   asOf: Date;
@@ -23,6 +24,7 @@ export interface ExploreServiceFilter {
   locationCode?: string;
   categoryIds?: string[];
   searchSkillIds?: string[];
+  excludeUserIds?: string[];
   skip: number;
   take: number;
   asOf: Date;

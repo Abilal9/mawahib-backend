@@ -26,6 +26,7 @@ import { SavedModule } from './modules/saved/saved.module';
 import { ServicesModule } from './modules/services/services.module';
 import { StaffModule } from './modules/staff/staff.module';
 import { TaxonomyModule } from './modules/taxonomy/taxonomy.module';
+import { UserBlocksModule } from './modules/user-blocks/user-blocks.module';
 import { UsersModule } from './modules/users/users.module';
 
 @Module({
@@ -33,6 +34,7 @@ import { UsersModule } from './modules/users/users.module';
     AppConfigModule,
     PrismaModule,
     SupabaseModule,
+    UserBlocksModule,
     UsersModule,
     AuthModule,
     AccountDeletionModule,

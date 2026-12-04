@@ -197,3 +197,63 @@ describe('NotificationsService', () => {
     });
   });
 });
+
+describe('social notification suppression', () => {
+  const notifications = { create: jest.fn() };
+  const blocks = { isBlocked: jest.fn() };
+
+  beforeEach(() => {
+    jest.resetAllMocks();
+  });
+
+  function service() {
+    return new NotificationsService(notifications as never, blocks as never);
+  }
+
+  it('does not store a social notice while the pair is blocked', async () => {
+    blocks.isBlocked.mockResolvedValue(true);
+    const result = await service().createNotification({
+      recipientId: 'u1',
+      actorId: 'u2',
+      type: NotificationType.connection_request,
+      title: 'Request',
+    });
+    expect(notifications.create).not.toHaveBeenCalled();
+    expect(result.type).toBe(NotificationType.connection_request);
+  });
+
+  it('still stores a work notice and a work-chat notice', async () => {
+    blocks.isBlocked.mockResolvedValue(true);
+    notifications.create.mockImplementation(async (input) => ({
+      ...input,
+      readAt: null,
+      createdAt: new Date(),
+      actor: null,
+    }));
+    await service().createNotification({
+      recipientId: 'u1',
+      actorId: 'u2',
+      type: NotificationType.work_request_event,
+      title: 'Work',
+    });
+    await service().createNotification({
+      recipientId: 'u1',
+      actorId: 'u2',
+      type: NotificationType.message_received,
+      title: 'Work chat',
+    });
+    expect(notifications.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('suppresses a connection-chat message notice', async () => {
+    blocks.isBlocked.mockResolvedValue(true);
+    await service().createNotification({
+      recipientId: 'u1',
+      actorId: 'u2',
+      type: NotificationType.message_received,
+      social: true,
+      title: 'Hello',
+    });
+    expect(notifications.create).not.toHaveBeenCalled();
+  });
+});

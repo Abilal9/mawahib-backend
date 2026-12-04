@@ -341,6 +341,7 @@ export class PushService {
       participantDeleted: context.participantDeleted,
       conversationArchived: context.conversationArchived,
       messageIsUser: context.messageIsUser,
+      socialPairBlocked: context.socialPairBlocked === true,
       viewingUntil:
         context.device.viewingConversationId === context.episode.conversationId
           ? context.device.viewingExpiresAt
@@ -367,13 +368,22 @@ export class PushService {
       fresh.device.userId !== fresh.episode.recipientUserId ||
       fresh.device.invalidatedAt != null ||
       fresh.episode.status !== 'OPEN' ||
+      fresh.socialPairBlocked === true ||
       (fresh.readThroughSequence != null && fresh.readThroughSequence >= fresh.episode.openingSequence)
     ) {
-      if (fresh) await this.finish(fresh, 'CANCELLED', 'ownership_changed');
+      if (fresh) {
+        await this.finish(
+          fresh,
+          'CANCELLED',
+          fresh.socialPairBlocked ? 'pair_blocked' : 'ownership_changed',
+        );
+      }
       return 'handled';
     }
     let outcome: PushSendOutcome;
     try {
+      // No database transaction is held across this provider call. A ticket
+      // Expo has already accepted cannot be recalled.
       outcome = await sender.send({
         to: fresh.device.expoPushToken,
         body: chatPushBody(context.senderDisplayName, context.senderDeleted),

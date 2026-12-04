@@ -6,6 +6,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import {
   MediaPurpose,
@@ -23,6 +24,7 @@ import {
 } from '../../common/save-cursor';
 import { MediaService } from '../media/media.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { UserBlocksService } from '../user-blocks/user-blocks.service';
 import {
   decodeFeedCursor,
   encodeFeedCursor,
@@ -67,6 +69,7 @@ export class PostsService {
     private readonly posts: PostsRepository,
     private readonly mediaService: MediaService,
     private readonly notifications: NotificationsService,
+    @Optional() private readonly blocks?: UserBlocksService,
   ) {}
 
   async create(authorId: string, dto: CreatePostDto): Promise<FeedPostDto> {
@@ -156,8 +159,9 @@ export class PostsService {
     const limit = Math.min(Math.max(limitRaw ?? DEFAULT_LIMIT, 1), 50);
     const cursor = decodeFeedCursor(cursorRaw);
     const peerIds = await this.posts.listActiveConnectionPeerIds(viewerId);
-    const socialAuthorIds = [viewerId, ...peerIds];
-    const excludeFromDiscovery = socialAuthorIds;
+    const blockedIds = await this.blockedPeerIds(viewerId);
+    const socialAuthorIds = [viewerId, ...peerIds.filter((id) => !blockedIds.includes(id))];
+    const excludeFromDiscovery = [...new Set([...socialAuthorIds, ...blockedIds])];
 
     const socialTarget = Math.ceil(limit * 0.7);
     const discoveryTarget = Math.floor(limit * 0.3);
@@ -281,6 +285,9 @@ export class PostsService {
     cursorRaw?: string,
     limitRaw?: number,
   ): Promise<FeedPageDto> {
+    if (viewerId !== authorId && (await this.blocks?.isBlocked(viewerId, authorId))) {
+      throw new NotFoundException('Posts not found');
+    }
     const limit = Math.min(Math.max(limitRaw ?? DEFAULT_LIMIT, 1), 50);
     const cursor = decodeFeedCursor(cursorRaw).social;
     const peerIds = await this.posts.listActiveConnectionPeerIds(viewerId);
@@ -326,8 +333,8 @@ export class PostsService {
       try {
         await this.posts.createLike(postId, viewerId);
         created = true;
-      } catch {
-        // Unique (postId,userId) — concurrent duplicate like is idempotent.
+      } catch (error) {
+        if (!isUniqueViolation(error)) throw error;
       }
       if (created && viewerId !== post.authorId) {
         await this.notifyPostLiked(post.authorId, viewerId, postId);
@@ -391,15 +398,18 @@ export class PostsService {
     );
     const page = rows.slice(0, limit);
     const hasMore = rows.length > limit;
+    const blocked = new Set(await this.blockedPeerIds(viewerId));
     const items = await this.hydrateFeedPosts(
       viewerId,
       page.map((row) => row.post),
       page.map(() => 'discovery'),
       new Set(peerIds),
+      new Set(page.filter((row) => blocked.has(row.post.authorId)).map((row) => row.post.id)),
     );
     page.forEach((row, index) => {
       items[index].savedAt = row.createdAt.toISOString();
       items[index].engagement.isSaved = true;
+      if (blocked.has(row.post.authorId)) this.presentUnavailable(items[index]);
     });
     const last = page[page.length - 1];
     return {
@@ -431,7 +441,14 @@ export class PostsService {
     const rows = await this.posts.listLikes(postId, cursor, limit + 1);
     const page = rows.slice(0, limit);
     const hasMore = rows.length > limit;
-    const items = page.map((row) => this.mapAuthor(row.user));
+    const blocked = new Set(await this.blockedPeerIds(viewerId));
+    const items = page.map((row) => {
+      const author = this.mapAuthor(row.user);
+      if (row.userId !== viewerId && blocked.has(row.userId)) {
+        author.profileNavigable = false;
+      }
+      return author;
+    });
     const last = page[page.length - 1];
     const nextCursor =
       hasMore && last
@@ -468,8 +485,9 @@ export class PostsService {
     const rows = await this.posts.listComments(postId, cursor, limit + 1, viewerId);
     const page = rows.slice(0, limit);
     const hasMore = rows.length > limit;
+    const blocked = new Set(await this.blockedPeerIds(viewerId));
     const items: PostCommentDto[] = page.map((c) =>
-      this.mapComment(c, viewerId, post.authorId),
+      this.mapComment(c, viewerId, post.authorId, blocked),
     );
     const nextCursor =
       hasMore && page.length > 0
@@ -534,6 +552,7 @@ export class PostsService {
   ): Promise<boolean> {
     if (post.author.deletedAt) return false;
     if (post.authorId === viewerId) return true;
+    if (await this.blocks?.isBlocked(viewerId, post.authorId)) return false;
     if (post.staffHiddenAt) return false;
     if (post.visibility === PostVisibility.public) return true;
     const peers = await this.posts.listActiveConnectionPeerIds(viewerId);
@@ -581,6 +600,7 @@ export class PostsService {
     posts: PostWithRelations[],
     sources?: FeedSourceDto[],
     connectedSet?: Set<string>,
+    unsignedPostIds?: Set<string>,
   ): Promise<FeedPostDto[]> {
     if (posts.length === 0) return [];
     const peerIds =
@@ -601,7 +621,9 @@ export class PostsService {
     const hiddenBeforeSign = new Set(
       await this.posts.idsHiddenFromViewer(postIds, viewerId),
     );
-    const signable = posts.filter((post) => !hiddenBeforeSign.has(post.id));
+    const signable = posts.filter(
+      (post) => !hiddenBeforeSign.has(post.id) && !unsignedPostIds?.has(post.id),
+    );
     const likeMap = new Map(likeCounts.map((r) => [r.postId, r._count]));
     const commentMap = new Map(commentCounts.map((r) => [r.postId, r._count]));
 
@@ -644,7 +666,7 @@ export class PostsService {
             isLiked: liked.has(post.id),
             isSaved: saved.has(post.id),
           },
-          mediaByPost.get(post.id) ?? [],
+          unsignedPostIds?.has(post.id) ? [] : (mediaByPost.get(post.id) ?? []),
         ),
       );
     }
@@ -739,6 +761,24 @@ export class PostsService {
     };
   }
 
+  private async blockedPeerIds(viewerId: string): Promise<string[]> {
+    return this.blocks?.activePeerIds(viewerId) ?? [];
+  }
+
+  private presentUnavailable(item: FeedPostDto): void {
+    item.unavailable = true;
+    item.text = '';
+    item.media = [];
+    item.author = {
+      ...item.author,
+      username: '',
+      title: null,
+      locationCity: null,
+      locationCountry: null,
+      profileNavigable: false,
+    };
+  }
+
   private mapAuthor(author: PostAuthor): FeedAuthorDto {
     return {
       id: author.id,
@@ -757,7 +797,12 @@ export class PostsService {
     comment: PostCommentWithAuthor,
     viewerId: string,
     postAuthorId: string,
+    blocked: Set<string> = new Set(),
   ): PostCommentDto {
+    const author = this.mapAuthor(comment.author);
+    if (comment.authorId !== viewerId && blocked.has(comment.authorId)) {
+      author.profileNavigable = false;
+    }
     return {
       id: comment.id,
       postId: comment.postId,
@@ -767,7 +812,7 @@ export class PostsService {
         comment.staffHiddenAt && comment.authorId === viewerId
           ? { hiddenByMawahib: true as const }
           : null,
-      author: this.mapAuthor(comment.author),
+      author,
       canDelete:
         comment.authorId === viewerId || postAuthorId === viewerId,
     };

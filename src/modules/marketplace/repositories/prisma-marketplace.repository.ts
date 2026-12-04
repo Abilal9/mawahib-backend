@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { refuseNewObligation } from '../../account-deletion/deletion-obligation';
+import { assertPairOpen } from '../../user-blocks/pair-block';
 import { assertAssetAttachable } from '../../account-deletion/asset-attachment';
 import {
   JobApplicationStatus,
@@ -357,7 +358,13 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
       deletedAt: null,
       ...(filter.posterId
         ? { posterId: filter.posterId }
-        : { staffHiddenAt: null, poster: { deletedAt: null, accountStatus: 'ACTIVE' as const } }),
+        : {
+            staffHiddenAt: null,
+            poster: { deletedAt: null, accountStatus: 'ACTIVE' as const },
+            ...(filter.excludePosterIds?.length
+              ? { posterId: { notIn: filter.excludePosterIds } }
+              : {}),
+          }),
       ...(statuses ? { status: { in: statuses } } : {}),
       ...(filter.exploreTag ? { exploreTag: filter.exploreTag } : {}),
       ...(filter.employmentType
@@ -449,6 +456,7 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
         throw new ConflictException('Listing is not open for applications');
       }
       await refuseNewObligation(tx, [input.applicantId, input.posterId]);
+      await assertPairOpen(tx, input.applicantId, input.posterId);
       const application = await tx.jobApplication.create({
         data: {
           listingId: input.listingId,
@@ -538,13 +546,27 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
     id: string,
     status: JobApplicationStatus,
   ): Promise<JobApplicationWithRelations> {
-    return this.prisma.jobApplication.update({
-      where: { id },
-      data: { status },
-      include: {
-        applicant: { select: { ...partySelect, accountType: true } },
-        listing: { include: applicationListingInclude },
-      },
+    const write = (tx: Prisma.TransactionClient | PrismaService) =>
+      tx.jobApplication.update({
+        where: { id },
+        data: { status },
+        include: {
+          applicant: { select: { ...partySelect, accountType: true } },
+          listing: { include: applicationListingInclude },
+        },
+      });
+    if (status !== JobApplicationStatus.accepted) return write(this.prisma);
+    return this.prisma.$transaction(async (tx) => {
+      const application = await tx.jobApplication.findUnique({
+        where: { id },
+        select: {
+          applicantId: true,
+          listing: { select: { posterId: true } },
+        },
+      });
+      if (!application) throw new NotFoundException('Application not found');
+      await assertPairOpen(tx, application.applicantId, application.listing.posterId);
+      return write(tx);
     });
   }
 
@@ -828,6 +850,7 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
         `;
         if (!openRows[0]) throw new NotFoundException('Service offering not found');
         await refuseNewObligation(tx, [input.senderUserId, input.recipientUserId]);
+        await assertPairOpen(tx, input.senderUserId, input.recipientUserId);
         return tx.workRequest.create({
           data: this.workRequestData(input),
           include: workRequestInclude,
@@ -836,6 +859,7 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
     }
     return this.prisma.$transaction(async (tx) => {
       await refuseNewObligation(tx, [input.senderUserId, input.recipientUserId]);
+      await assertPairOpen(tx, input.senderUserId, input.recipientUserId);
       return tx.workRequest.create({
         data: this.workRequestData(input),
         include: workRequestInclude,
@@ -936,7 +960,8 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
       rejectionComment?: string;
     };
   }): Promise<WorkRequestWithRelations> {
-    return this.prisma.workRequest.update({
+    const write = (tx: Prisma.TransactionClient | PrismaService) =>
+      tx.workRequest.update({
       where: { id: input.id },
       data: {
         status: input.to,
@@ -969,6 +994,16 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
         },
       },
       include: workRequestInclude,
+    });
+    if (input.to !== WorkRequestStatus.changes_requested) return write(this.prisma);
+    return this.prisma.$transaction(async (tx) => {
+      const row = await tx.workRequest.findFirst({
+        where: { id: input.id, deletedAt: null },
+        select: { clientUserId: true, providerUserId: true },
+      });
+      if (!row) throw new NotFoundException('Work request not found');
+      await assertPairOpen(tx, row.clientUserId, row.providerUserId);
+      return write(tx);
     });
   }
 
@@ -1015,6 +1050,7 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
       });
       if (!request) throw new NotFoundException('Work request not found');
       await refuseNewObligation(tx, [request.clientUserId, request.providerUserId]);
+      await assertPairOpen(tx, request.clientUserId, request.providerUserId);
       if (request.workEngagementId) {
         throw new ConflictException('This request already has an engagement');
       }
@@ -1566,6 +1602,9 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
         })
       ) {
         throw new NotFoundException('Job listing not found');
+      }
+      if (row.poster_id !== userId) {
+        await assertPairOpen(tx, userId, row.poster_id);
       }
       await tx.jobSave.create({ data: { jobId, userId } });
     });

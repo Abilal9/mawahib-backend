@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
 import {
   MediaPurpose,
   MediaStatus,
@@ -7,6 +7,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { assertAssetAttachable } from '../../account-deletion/asset-attachment';
+import { assertPairOpen } from '../../user-blocks/pair-block';
 import { SaveCursor } from '../../../common/save-cursor';
 import { savedPostWhere } from '../saved-post.query';
 import { visiblePostsWhere } from '../visible-post-count';
@@ -191,7 +192,15 @@ export class PrismaPostsRepository implements PostsRepository {
   }
 
   createLike(postId: string, userId: string) {
-    return this.prisma.postLike.create({ data: { postId, userId } });
+    return this.prisma.$transaction(async (tx) => {
+      const post = await tx.post.findUnique({
+        where: { id: postId },
+        select: { authorId: true },
+      });
+      if (!post) throw new NotFoundException('Post not found');
+      if (post.authorId !== userId) await assertPairOpen(tx, userId, post.authorId);
+      return tx.postLike.create({ data: { postId, userId } });
+    });
   }
 
   async deleteLike(postId: string, userId: string): Promise<void> {
@@ -207,7 +216,15 @@ export class PrismaPostsRepository implements PostsRepository {
   }
 
   createSave(postId: string, userId: string) {
-    return this.prisma.postSave.create({ data: { postId, userId } });
+    return this.prisma.$transaction(async (tx) => {
+      const post = await tx.post.findUnique({
+        where: { id: postId },
+        select: { authorId: true },
+      });
+      if (!post) throw new NotFoundException('Post not found');
+      if (post.authorId !== userId) await assertPairOpen(tx, userId, post.authorId);
+      return tx.postSave.create({ data: { postId, userId } });
+    });
   }
 
   async deleteSave(postId: string, userId: string): Promise<void> {
@@ -331,9 +348,19 @@ export class PrismaPostsRepository implements PostsRepository {
     authorId: string;
     text: string;
   }): Promise<PostCommentWithAuthor> {
-    return this.prisma.postComment.create({
-      data: input,
-      include: commentInclude,
+    return this.prisma.$transaction(async (tx) => {
+      const post = await tx.post.findUnique({
+        where: { id: input.postId },
+        select: { authorId: true },
+      });
+      if (!post) throw new NotFoundException('Post not found');
+      if (post.authorId !== input.authorId) {
+        await assertPairOpen(tx, input.authorId, post.authorId);
+      }
+      return tx.postComment.create({
+        data: input,
+        include: commentInclude,
+      });
     });
   }
 

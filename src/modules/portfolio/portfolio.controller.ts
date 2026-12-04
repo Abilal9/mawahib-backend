@@ -75,8 +75,9 @@ export class PublicPortfolioController {
 
   @Get(':userId/portfolio')
   listByUser(
+    @CurrentUser() user: JwtPayload,
     @Param('userId') userId: string,
   ): Promise<PortfolioProjectResponseDto[]> {
-    return this.portfolioService.listByUser(userId);
+    return this.portfolioService.listByUser(userId, user.sub);
   }
 }

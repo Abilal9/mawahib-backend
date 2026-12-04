@@ -161,10 +161,11 @@ export class PrismaPushStore implements PushStore {
         episode: {
           include: {
             device: true,
-            conversation: { select: { archivedAt: true } },
+            conversation: { select: { archivedAt: true, type: true } },
             openingMessage: {
               select: {
                 kind: true,
+                senderId: true,
                 sender: { select: { displayName: true, deletedAt: true } },
               },
             },
@@ -177,6 +178,26 @@ export class PrismaPushStore implements PushStore {
       where: { id: delivery.episode.recipientUserId },
       select: { accountStatus: true, deletedAt: true },
     });
+    const senderId = delivery.episode.openingMessage.senderId;
+    const socialPairBlocked =
+      delivery.episode.conversation.type === 'connection' && senderId
+        ? (await this.prisma.userBlock.findFirst({
+            where: {
+              unblockedAt: null,
+              OR: [
+                {
+                  blockerUserId: delivery.episode.recipientUserId,
+                  blockedUserId: senderId,
+                },
+                {
+                  blockerUserId: senderId,
+                  blockedUserId: delivery.episode.recipientUserId,
+                },
+              ],
+            },
+            select: { id: true },
+          })) != null
+        : false;
     const participant = await this.prisma.conversationParticipant.findUnique({
       where: {
         conversationId_userId: {
@@ -199,6 +220,7 @@ export class PrismaPushStore implements PushStore {
       messageIsUser: delivery.episode.openingMessage.kind === 'user',
       senderDisplayName: delivery.episode.openingMessage.sender?.displayName ?? null,
       senderDeleted: delivery.episode.openingMessage.sender?.deletedAt != null,
+      socialPairBlocked,
     };
   }
 

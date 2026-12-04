@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ConnectionRequestStatus, Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
+import { lockUsersThenPair, pairBlocked } from '../../user-blocks/pair-block';
 import {
   activeConnectionWhere,
   planAccept,
@@ -36,7 +37,7 @@ async function lockPair(
   userLowId: string,
   userHighId: string,
 ): Promise<void> {
-  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${userLowId}), hashtext(${userHighId}))`;
+  await lockUsersThenPair(tx, userLowId, userHighId);
 }
 
 const userInclude = {
@@ -233,6 +234,9 @@ export class PrismaConnectionsRepository implements ConnectionsRepository {
     try {
       const written = await this.prisma.$transaction(async (tx) => {
         await lockPair(tx, pair.userLowId, pair.userHighId);
+        if (await pairBlocked(tx, input.fromUserId, input.toUserId)) {
+          return { type: 'blocked' as const };
+        }
         const active = await tx.connection.findFirst({
           where: {
             userLowId: pair.userLowId,
@@ -285,6 +289,7 @@ export class PrismaConnectionsRepository implements ConnectionsRepository {
         });
         return { type: 'ok' as const, id: input.id };
       }, TX);
+      if (written.type === 'blocked') return { kind: 'blocked' };
       if (written.type === 'conflict') {
         return { kind: 'conflict', message: written.message };
       }
@@ -332,12 +337,13 @@ export class PrismaConnectionsRepository implements ConnectionsRepository {
           request,
           connection,
         });
-        if (
-          plan.type === 'not_found' ||
-          plan.type === 'forbidden' ||
-          plan.type === 'conflict' ||
-          plan.type === 'idempotent'
-        ) {
+        if (plan.type === 'not_found' || plan.type === 'forbidden') {
+          return plan;
+        }
+        if (await pairBlocked(tx, preview.fromUserId, preview.toUserId)) {
+          return { type: 'blocked' as const };
+        }
+        if (plan.type === 'conflict' || plan.type === 'idempotent') {
           return plan;
         }
 
@@ -393,6 +399,7 @@ export class PrismaConnectionsRepository implements ConnectionsRepository {
 
       if (written.type === 'not_found') return { kind: 'not_found' };
       if (written.type === 'forbidden') return { kind: 'forbidden' };
+      if (written.type === 'blocked') return { kind: 'blocked' };
       if (written.type === 'conflict') {
         return { kind: 'conflict', message: written.message };
       }

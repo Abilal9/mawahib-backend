@@ -51,6 +51,8 @@ export type RecheckInput = {
   conversationArchived: boolean;
   messageIsUser: boolean;
   viewingUntil: Date | null;
+  /** Connection chat only. Work chats leave this unset. */
+  socialPairBlocked?: boolean;
 };
 
 export type RecheckDecision =
@@ -78,6 +80,7 @@ export function recheckDelivery(input: RecheckInput): RecheckDecision {
     return { action: 'cancel', reason: 'not_participant' };
   }
   if (input.conversationArchived) return { action: 'cancel', reason: 'archived' };
+  if (input.socialPairBlocked) return { action: 'cancel', reason: 'pair_blocked' };
   if (!input.messageIsUser) return { action: 'cancel', reason: 'not_user_message' };
   if (input.viewingUntil && input.viewingUntil.getTime() > input.now.getTime()) {
     return { action: 'defer', until: input.viewingUntil };

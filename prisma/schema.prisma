@@ -452,9 +452,25 @@ model User {
   reportsFiled               ContentReport[]          @relation("ReportReporter")
   reportsReceived            ContentReport[]          @relation("ReportSubject")
   pushDevices                PushDevice[]
+  blocksMade                 UserBlock[]              @relation("UserBlockBlocker")
+  blocksReceived             UserBlock[]              @relation("UserBlockBlocked")
 
   @@index([accountType])
   @@map("users")
+}
+
+/// One person's directional block. The other person's row is a separate record.
+model UserBlock {
+  id             String    @id @db.Uuid
+  blockerUserId  String    @map("blocker_user_id") @db.Uuid
+  blockedUserId  String    @map("blocked_user_id") @db.Uuid
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  unblockedAt    DateTime? @map("unblocked_at") @db.Timestamptz(6)
+
+  blocker User @relation("UserBlockBlocker", fields: [blockerUserId], references: [id], onDelete: Cascade)
+  blocked User @relation("UserBlockBlocked", fields: [blockedUserId], references: [id], onDelete: Cascade)
+
+  @@map("user_blocks")
 }
 
 model Profile {

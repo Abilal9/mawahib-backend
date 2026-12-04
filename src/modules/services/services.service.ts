@@ -4,6 +4,7 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PackageTier } from '@prisma/client';
 import { isUniqueViolation } from '../../common/prisma-errors';
@@ -20,6 +21,7 @@ import {
   normalizeCountryCode,
 } from '../../common/location/geo';
 import { MediaService } from '../media/media.service';
+import { UserBlocksService } from '../user-blocks/user-blocks.service';
 import { ReviewClock } from '../reviews/review-clock';
 import { ListServiceReviewsQueryDto } from '../reviews/dto/list-reviews.dto';
 import { ReviewsService } from '../reviews/reviews.service';
@@ -49,6 +51,7 @@ export class ServicesService {
     private readonly mediaService: MediaService,
     private readonly reviews: ReviewsService,
     private readonly reviewClock: ReviewClock,
+    @Optional() private readonly blocks?: UserBlocksService,
   ) {}
 
   async listMine(userId: string): Promise<ServiceOfferingResponseDto[]> {
@@ -60,6 +63,9 @@ export class ServicesService {
     ownerId: string,
     viewerId: string,
   ): Promise<ServiceOfferingResponseDto[]> {
+    if (ownerId !== viewerId && (await this.blocks?.isBlocked(viewerId, ownerId))) {
+      throw new NotFoundException('Services not found');
+    }
     const rows = await this.offerings.listByUser(ownerId, {
       publishedOnly: true,
     });
@@ -78,6 +84,13 @@ export class ServicesService {
     serviceId: string,
   ): Promise<{ isSaved: true }> {
     const offering = await this.offerings.findSaveTarget(serviceId);
+    if (
+      offering &&
+      offering.userId !== viewerId &&
+      (await this.blocks?.isBlocked(viewerId, offering.userId))
+    ) {
+      throw new NotFoundException('Service not found');
+    }
     if (
       !offering ||
       !canSaveService({
@@ -124,9 +137,20 @@ export class ServicesService {
     );
     const page = rows.slice(0, limit);
     const hasMore = rows.length > limit;
+    const blocked = new Set((await this.blocks?.activePeerIds(viewerId)) ?? []);
     const items = await Promise.all(
       page.map(async (row) => {
-        const dto = await this.mapOne(row.service);
+        const dto = blocked.has(row.service.userId)
+          ? ServiceOfferingResponseDto.fromEntity(row.service, new Map(), EMPTY_AGGREGATE)
+          : await this.mapOne(row.service);
+        if (blocked.has(row.service.userId)) {
+          dto.unavailable = true;
+          dto.description = '';
+          dto.images = [];
+          dto.mediaAssetIds = [];
+          dto.packages = [];
+          dto.addons = [];
+        }
         dto.isSaved = true;
         dto.savedAt = row.createdAt.toISOString();
         const owner = (
@@ -141,8 +165,8 @@ export class ServicesService {
         ).user;
         if (owner) {
           dto.ownerDisplayName = owner.displayName;
-          dto.ownerUsername = owner.username;
-          dto.ownerAvatarUrl = owner.profile?.avatarUrl ?? null;
+          dto.ownerUsername = dto.unavailable ? '' : owner.username;
+          dto.ownerAvatarUrl = dto.unavailable ? null : (owner.profile?.avatarUrl ?? null);
           dto.ownerIsVerified = owner.isVerified;
         }
         return dto;
@@ -324,6 +348,12 @@ export class ServicesService {
   async listReviews(serviceId: string, query: ListServiceReviewsQueryDto, viewerId: string) {
     const offering = await this.offerings.findById(serviceId);
     if (!offering) throw new NotFoundException('Service offering not found');
+    if (
+      offering.userId !== viewerId &&
+      (await this.blocks?.isBlocked(viewerId, offering.userId))
+    ) {
+      throw new NotFoundException('Service offering not found');
+    }
     if (offering.userId !== viewerId) {
       const owner = await this.users.findById(offering.userId);
       if (!canSaveService({

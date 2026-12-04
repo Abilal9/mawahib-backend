@@ -21,9 +21,10 @@ import { StaffJwtStrategy } from './staff-jwt.strategy';
 import { StaffGuard } from './staff.guard';
 import { StaffMembershipService } from './staff-membership.service';
 import { StaffSessionController } from './staff-session.controller';
+import { StoriesModule } from '../stories/stories.module';
 
 @Module({
-  imports: [HealthModule, MediaModule, InvoicesModule, AccountDeletionModule],
+  imports: [HealthModule, MediaModule, InvoicesModule, AccountDeletionModule, StoriesModule],
   controllers: [
     StaffSessionController,
     AdminReadController,

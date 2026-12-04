@@ -579,7 +579,7 @@ async function deletableFileKeys(
   const ids = [...candidates.keys()];
   if (!ids.length) return [];
   const kept = new Set<string>();
-  const [invoices, messages, workFiles, reviews, services, posts, portfolio] = await Promise.all([
+  const [invoices, messages, workFiles, reviews, services, posts, portfolio, stories] = await Promise.all([
     tx.invoice.findMany({
       where: { documentMediaAssetId: { in: ids } },
       select: { documentMediaAssetId: true },
@@ -608,6 +608,10 @@ async function deletableFileKeys(
       where: { mediaAssetId: { in: ids } },
       select: { mediaAssetId: true },
     }),
+    tx.story.findMany({
+      where: { mediaAssetId: { in: ids } },
+      select: { mediaAssetId: true },
+    }),
   ]);
   for (const row of invoices) if (row.documentMediaAssetId) kept.add(row.documentMediaAssetId);
   for (const row of messages) kept.add(row.mediaAssetId);
@@ -616,6 +620,7 @@ async function deletableFileKeys(
   for (const row of services) kept.add(row.mediaAssetId);
   for (const row of posts) kept.add(row.mediaAssetId);
   for (const row of portfolio) kept.add(row.mediaAssetId);
+  for (const row of stories) kept.add(row.mediaAssetId);
   return [...candidates.values()]
     .filter((row) => !kept.has(row.id))
     .map((row) => ({ bucket: row.bucket, objectKey: row.objectKey }));

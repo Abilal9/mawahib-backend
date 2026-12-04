@@ -200,6 +200,39 @@ describe('MediaService', () => {
     expect(mediaRepo.markFailed).not.toHaveBeenCalled();
   });
 
+  it('completes a story upload without returning a read url', async () => {
+    const asset = {
+      id: 'media-story',
+      ownerId: 'user-1',
+      bucket: 'stories',
+      objectKey: 'user-1/media-story.jpg',
+      mimeType: 'image/jpeg',
+      byteSize: BigInt(1000),
+      purpose: MediaPurpose.story,
+      status: MediaStatus.pending,
+      width: null,
+      height: null,
+      deletedAt: null,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    mediaRepo.findOwnedById.mockResolvedValue(asset);
+    supabase.getStoredObjectMeta.mockResolvedValue({
+      byteSize: 1000,
+      mimeType: 'image/jpeg',
+    });
+    mediaRepo.markReady.mockResolvedValue({
+      ...asset,
+      status: MediaStatus.ready,
+    });
+
+    const ready = await service.completeUpload('user-1', 'media-story');
+    expect(ready.status).toBe('ready');
+    expect(ready.url).toBeNull();
+    expect(supabase.createSignedReadUrl).not.toHaveBeenCalled();
+    expect(mediaRepo.markFailed).not.toHaveBeenCalled();
+  });
+
   it('rejects an upload whose stored size does not match the session', async () => {
     mediaRepo.findOwnedById.mockResolvedValue({
       id: 'media-1',

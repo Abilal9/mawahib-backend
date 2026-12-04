@@ -175,7 +175,7 @@ export class DeletionCleanupRunner implements OnModuleInit, OnModuleDestroy {
       `;
       const asset = rows[0];
       if (!asset) return 'missing' as const;
-      const [invoice, message, workFile, review, service, post, portfolio] = await Promise.all([
+      const [invoice, message, workFile, review, service, post, portfolio, story] = await Promise.all([
         tx.invoice.findFirst({ where: { documentMediaAssetId: asset.id }, select: { id: true } }),
         tx.messageAttachment.findFirst({ where: { mediaAssetId: asset.id }, select: { id: true } }),
         tx.workRequestAttachment.findFirst({ where: { mediaAssetId: asset.id }, select: { id: true } }),
@@ -183,7 +183,9 @@ export class DeletionCleanupRunner implements OnModuleInit, OnModuleDestroy {
         tx.serviceMedia.findFirst({ where: { mediaAssetId: asset.id }, select: { id: true } }),
         tx.postMedia.findFirst({ where: { mediaAssetId: asset.id }, select: { id: true } }),
         tx.portfolioMedia.findFirst({ where: { mediaAssetId: asset.id }, select: { id: true } }),
+        tx.story.findFirst({ where: { mediaAssetId: asset.id }, select: { id: true } }),
       ]);
+      if (story) return 'referenced' as const;
       if (invoice || message || workFile || review || service || post || portfolio) {
         await tx.mediaAsset.update({ where: { id: asset.id }, data: { deletedAt: null } });
         return 'referenced' as const;

@@ -1,4 +1,5 @@
 import {
+  ForbiddenException,
   Injectable,
   Logger,
   ServiceUnavailableException,
@@ -20,7 +21,8 @@ export type StorageBucket =
   | 'covers'
   | 'work-requests'
   | 'invoices'
-  | 'reviews';
+  | 'reviews'
+  | 'stories';
 
 export interface SignedUploadResult {
   path: string;
@@ -220,6 +222,12 @@ export class SupabaseService {
         fileSizeLimit: 10 * 1024 * 1024,
         allowedMimeTypes: ['image/jpeg', 'image/png'],
       },
+      {
+        id: 'stories',
+        public: false,
+        fileSizeLimit: 8 * 1024 * 1024,
+        allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+      },
     ];
 
     for (const spec of specs) {
@@ -351,11 +359,23 @@ export class SupabaseService {
    * current user may read the object before calling it. The in-memory cache
    * only avoids minting a new signature for the same storage path.
    */
+  /**
+   * Story bytes are streamed by the API after a per-request check.
+   * A client storage URL would remain retrievable from the Smart CDN after
+   * the token expired, so this bucket must never be signed.
+   */
   async createSignedReadUrl(
     bucket: StorageBucket,
     objectKey: string,
     expiresInSeconds = SIGNED_READ_URL_TTL_SECONDS,
   ): Promise<string> {
+    if (bucket === 'stories') {
+      throw new ForbiddenException({
+        statusCode: 403,
+        code: 'STORY_URL_FORBIDDEN',
+        message: 'Story media is not served by a storage URL.',
+      });
+    }
     if (bucket === 'avatars' || bucket === 'covers') {
       return this.getPublicUrl(bucket, objectKey);
     }
@@ -377,6 +397,27 @@ export class SupabaseService {
       data.signedUrl,
     );
     return data.signedUrl;
+  }
+
+  /**
+   * Server-side read. Callers authorize first. The returned bytes are not a
+   * client URL, so the storage CDN is not a product retrieval path.
+   * Null means the object is missing. Transport failures throw.
+   */
+  async downloadObject(
+    bucket: StorageBucket,
+    objectKey: string,
+  ): Promise<Buffer | null> {
+    const client = this.requireClient();
+    const { data, error } = await client.storage.from(bucket).download(objectKey);
+    if (error || !data) {
+      const status = error?.status;
+      const message = error?.message ?? '';
+      if (status === 400 || status === 404 || /not found/i.test(message)) return null;
+      this.logger.warn(`downloadObject failed: ${message}`);
+      throw new ServiceUnavailableException('Could not read the stored object');
+    }
+    return Buffer.from(await data.arrayBuffer());
   }
 
   /** Drop a cached signature after the stored object is removed. */

@@ -61,6 +61,7 @@ export class PrismaMediaAssetRepository implements MediaAssetRepository {
         id: { in: ids },
         status: MediaStatus.ready,
         deletedAt: null,
+        purpose: { not: 'story' },
       },
     });
   }

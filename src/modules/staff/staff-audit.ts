@@ -67,6 +67,8 @@ const LABELS: Record<StaffAuditAction, string> = {
   job_restored: 'Job restored',
   service_hidden: 'Service hidden',
   service_restored: 'Service restored',
+  story_hidden: 'Story hidden',
+  story_restored: 'Story restored',
   invoice_retried: 'Invoice retry requested',
   staff_work_closed: 'Work closed by Mawahib',
   staff_financial_follow_up_recorded: 'Financial follow-up recorded',

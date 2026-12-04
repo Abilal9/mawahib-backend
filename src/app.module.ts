@@ -23,6 +23,7 @@ import { PublicModule } from './modules/public/public.module';
 import { ReportsModule } from './modules/reports/reports.module';
 import { ReviewsModule } from './modules/reviews/reviews.module';
 import { SavedModule } from './modules/saved/saved.module';
+import { StoriesModule } from './modules/stories/stories.module';
 import { ServicesModule } from './modules/services/services.module';
 import { StaffModule } from './modules/staff/staff.module';
 import { TaxonomyModule } from './modules/taxonomy/taxonomy.module';
@@ -55,6 +56,7 @@ import { UsersModule } from './modules/users/users.module';
     PublicModule,
     ReviewsModule,
     ReportsModule,
+    StoriesModule,
     SavedModule,
     HealthModule,
   ],

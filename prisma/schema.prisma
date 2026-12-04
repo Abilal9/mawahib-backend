@@ -40,6 +40,8 @@ enum MediaPurpose {
   invoice
   /// Review photos (JPEG/PNG)
   review
+  /// Ephemeral photo story. Never served by a storage URL.
+  story
 }
 
 enum JobPricingType {
@@ -143,6 +145,8 @@ enum StaffAuditAction {
   job_restored
   service_hidden
   service_restored
+  story_hidden
+  story_restored
   invoice_retried
   staff_work_closed
   staff_financial_follow_up_recorded
@@ -175,6 +179,7 @@ enum ReportTargetType {
   engagement_review
   job_listing
   service_offering
+  story
 }
 
 enum ReportReason {
@@ -454,6 +459,7 @@ model User {
   pushDevices                PushDevice[]
   blocksMade                 UserBlock[]              @relation("UserBlockBlocker")
   blocksReceived             UserBlock[]              @relation("UserBlockBlocked")
+  stories                    Story[]                  @relation("StoryAuthor")
 
   @@index([accountType])
   @@map("users")
@@ -549,6 +555,7 @@ model MediaAsset {
   workRequestAttachments WorkRequestAttachment[]
   invoices               Invoice[]
   reviewMedia            EngagementReviewMedia[]
+  stories                Story[]
 
   @@unique([bucket, objectKey])
   @@index([ownerId, status])
@@ -1526,6 +1533,8 @@ model StaffAuditEvent {
   targetServiceOfferingId String?          @map("target_service_offering_id") @db.Uuid
   /// No foreign key, so the audit remains if the invoice row is later removed.
   targetInvoiceId         String?          @map("target_invoice_id") @db.Uuid
+  /// No foreign key, so the audit remains after the story row is removed.
+  targetStoryId           String?          @map("target_story_id") @db.Uuid
 
   actor        StaffMember?   @relation(fields: [actorStaffMemberId], references: [id], onDelete: Restrict)
   targetReport ContentReport? @relation(fields: [targetReportId], references: [id], onDelete: Restrict)
@@ -1541,7 +1550,38 @@ model StaffAuditEvent {
   @@index([targetJobListingId, createdAt(sort: Desc)])
   @@index([targetServiceOfferingId, createdAt(sort: Desc)])
   @@index([targetInvoiceId, createdAt(sort: Desc)])
+  @@index([targetStoryId, createdAt(sort: Desc)], map: "staff_audit_events_target_story_id_created_at_idx")
   @@map("staff_audit_events")
+}
+
+/// Photo stories for the author and current mutual connections.
+/// Partial indexes stories_author_live_idx, stories_cleanup_pending_idx,
+/// stories_deleted_cleanup_idx, content_reports_story_open_idx, and
+/// media_assets_story_unattached_idx are SQL-only.
+model Story {
+  id                     String    @id @db.Uuid
+  authorId               String    @map("author_id") @db.Uuid
+  mediaAssetId           String    @unique @map("media_asset_id") @db.Uuid
+  clientKey              String    @map("client_key") @db.VarChar(128)
+  publishedAt            DateTime  @default(now()) @map("published_at") @db.Timestamptz(6)
+  expiresAt              DateTime  @map("expires_at") @db.Timestamptz(6)
+  deletedAt              DateTime? @map("deleted_at") @db.Timestamptz(6)
+  staffHiddenAt          DateTime? @map("staff_hidden_at") @db.Timestamptz(6)
+  moderationVersion      Int       @default(0) @map("moderation_version")
+  evidenceRetainUntil    DateTime? @map("evidence_retain_until") @db.Timestamptz(6)
+  mediaRemovalReservedAt DateTime? @map("media_removal_reserved_at") @db.Timestamptz(6)
+  mediaRemovedAt         DateTime? @map("media_removed_at") @db.Timestamptz(6)
+  cleanupAttempts        Int       @default(0) @map("cleanup_attempts")
+  cleanupNextAttemptAt   DateTime? @map("cleanup_next_attempt_at") @db.Timestamptz(6)
+  cleanupLastError       String?   @map("cleanup_last_error") @db.VarChar(500)
+  createdAt              DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  author     User       @relation("StoryAuthor", fields: [authorId], references: [id], onDelete: Restrict)
+  mediaAsset MediaAsset @relation(fields: [mediaAssetId], references: [id], onDelete: Restrict)
+
+  @@unique([authorId, clientKey], map: "stories_author_client_key_key")
+  @@map("stories")
 }
 
 /// Product reports for staff review. Reporter comes from the product JWT.

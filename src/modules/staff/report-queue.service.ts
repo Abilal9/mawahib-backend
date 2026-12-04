@@ -3,6 +3,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { Prisma, ReportStatus, ReportTargetType, StaffAuditAction } from '@prisma/client';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
@@ -11,6 +12,7 @@ import { publishedReviewSql } from '../reviews/review-sql';
 import { decodeCursor, encodeCursor, optionalCursor, type PageCursor } from './admin-read.query';
 import { ContentModerationService } from './content-moderation.service';
 import { ReportStatusDto } from '../reports/report.dto';
+import { StoryStaffService } from '../stories/story-staff.service';
 
 const REPORT_ACTIONS = [
   StaffAuditAction.report_resolved,
@@ -23,6 +25,7 @@ export class ReportQueueService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly moderation: ContentModerationService,
+    @Optional() private readonly storyStaff?: StoryStaffService,
   ) {}
 
   async summary() {
@@ -127,7 +130,9 @@ export class ReportQueueService {
       reportedUser: person(row.reportedUser),
       targetCounts: counts.get(countKey(row.targetType, row.targetId)) ?? null,
       target: await this.targetContext(row.targetType, row.targetId, row.contextPostId),
-      contentModeration: await this.moderation.readForReport(row.targetType, row.targetId),
+      contentModeration: row.targetType === 'story'
+        ? (await this.storyStaff?.readForReport(row.targetId)) ?? null
+        : await this.moderation.readForReport(row.targetType, row.targetId),
       history: row.auditEvents.map((event) => ({
         id: event.id,
         action: event.action,
@@ -156,8 +161,8 @@ export class ReportQueueService {
       if (!staff || staff.status !== 'active' || staff.role !== 'operator') {
         throw new NotFoundException('Report not found.');
       }
-      const rows = await tx.$queryRaw<Array<{ id: string; status: ReportStatus }>>`
-        SELECT id::text AS id, status::text AS status
+      const rows = await tx.$queryRaw<Array<{ id: string; status: ReportStatus; target_type: string; target_id: string }>>`
+        SELECT id::text AS id, status::text AS status, target_type::text AS target_type, target_id::text AS target_id
         FROM content_reports
         WHERE id = CAST(${id} AS uuid)
         FOR UPDATE
@@ -197,8 +202,27 @@ export class ReportQueueService {
           reason: note,
         },
       });
+      if (current.target_type === 'story') {
+        await tx.$queryRaw`SELECT id FROM stories WHERE id = ${current.target_id}::uuid FOR UPDATE`;
+        if (next === 'resolved' || next === 'dismissed') {
+          await tx.$executeRaw`
+            UPDATE stories
+            SET evidence_retain_until = GREATEST(
+                  COALESCE(evidence_retain_until, '-infinity'::timestamptz),
+                  now() + interval '30 days'
+                ),
+                updated_at = now()
+            WHERE id = ${current.target_id}::uuid
+          `;
+        }
+      }
       return { id, status: next };
     });
+  }
+
+  private storyContext(targetId: string) {
+    if (!this.storyStaff) return { state: 'missing' as const };
+    return this.storyStaff.context(targetId);
   }
 
   private async targetContext(type: ReportTargetType, targetId: string, postId: string | null) {
@@ -256,6 +280,7 @@ export class ReportQueueService {
     if (type === 'engagement_review') return this.reviewContext(targetId);
     if (type === 'job_listing') return this.jobContext(targetId);
     if (type === 'service_offering') return this.serviceContext(targetId);
+    if (type === 'story') return this.storyContext(targetId);
     const request = await this.prisma.workRequest.findUnique({
       where: { id: targetId },
       select: {

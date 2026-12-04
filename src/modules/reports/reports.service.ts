@@ -11,6 +11,7 @@ import { canReadListing } from '../marketplace/listing-visibility';
 import { getReviewAsOf } from '../reviews/review-clock';
 import { publishedReviewSql } from '../reviews/review-sql';
 import { canSaveService } from '../services/saved-service.query';
+import { lockUsersThenPair, pairBlocked } from '../user-blocks/pair-block';
 import { CreateReportDto } from './report.dto';
 
 const HOUR_LIMIT = 10;
@@ -130,6 +131,7 @@ export class ReportsService {
     if (targetType === 'engagement_review') return this.resolveReview(tx, reporterId, targetId);
     if (targetType === 'job_listing') return this.resolveJob(tx, reporterId, targetId);
     if (targetType === 'service_offering') return this.resolveService(tx, reporterId, targetId);
+    if (targetType === 'story') return this.resolveStory(tx, reporterId, targetId);
     const rows = await tx.$queryRaw<WorkRequestLock[]>`
       SELECT sender_user_id::text AS sender_user_id,
              recipient_user_id::text AS recipient_user_id,
@@ -158,6 +160,52 @@ export class ReportsService {
       FOR UPDATE
     `;
     return rows.length > 0;
+  }
+
+  private async resolveStory(tx: Prisma.TransactionClient, reporterId: string, targetId: string) {
+    const preview = await tx.$queryRaw<Array<{ author_id: string }>>`
+      SELECT author_id::text AS author_id FROM stories WHERE id = ${targetId}::uuid
+    `;
+    if (!preview[0]) unavailable();
+    if (preview[0].author_id === reporterId) ownContent('content');
+    await lockUsersThenPair(tx, reporterId, preview[0].author_id);
+    const rows = await tx.$queryRaw<Array<{
+      author_id: string;
+      deleted_at: Date | null;
+      staff_hidden_at: Date | null;
+      media_removal_reserved_at: Date | null;
+      author_deleted: Date | null;
+      account_status: string;
+      live: boolean;
+    }>>`
+      SELECT s.author_id::text AS author_id,
+             s.deleted_at,
+             s.staff_hidden_at,
+             s.media_removal_reserved_at,
+             u.deleted_at AS author_deleted,
+             u.account_status::text AS account_status,
+             s.expires_at > now() AS live
+      FROM stories s
+      JOIN users u ON u.id = s.author_id
+      WHERE s.id = ${targetId}::uuid
+      FOR UPDATE OF s
+    `;
+    const row = rows[0];
+    if (
+      !row ||
+      !row.live ||
+      row.deleted_at ||
+      row.staff_hidden_at ||
+      row.media_removal_reserved_at ||
+      row.author_deleted ||
+      row.account_status !== 'ACTIVE'
+    ) {
+      unavailable();
+    }
+    if (await pairBlocked(tx, reporterId, row.author_id)) unavailable();
+    const connected = await this.lockActiveConnection(tx, reporterId, row.author_id);
+    if (!connected) unavailable();
+    return { reportedUserId: row.author_id, postId: null };
   }
 
   private async resolveUser(tx: Prisma.TransactionClient, reporterId: string, targetId: string) {

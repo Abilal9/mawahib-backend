@@ -79,6 +79,11 @@ const PURPOSE_CONFIG: Record<
     maxBytes: 10 * 1024 * 1024,
     mimeTypes: ['image/jpeg', 'image/png'],
   },
+  story: {
+    bucket: 'stories',
+    maxBytes: 8 * 1024 * 1024,
+    mimeTypes: ['image/jpeg', 'image/png', 'image/webp'],
+  },
 };
 
 /** Assets the server creates itself — clients may never open upload sessions. */
@@ -151,10 +156,7 @@ export class MediaService {
       throw new NotFoundException('Media asset not found');
     }
     if (asset.status === MediaStatus.ready) {
-      const url = await this.resolveUrl(
-        asset.bucket as StorageBucket,
-        asset.objectKey,
-      );
+      const url = await this.urlForReadyAsset(asset.bucket as StorageBucket, asset.objectKey);
       return MediaAssetResponseDto.fromEntity(asset, url);
     }
 
@@ -183,10 +185,7 @@ export class MediaService {
     }
 
     const ready = await this.media.markReady(asset.id);
-    const url = await this.resolveUrl(
-      ready.bucket as StorageBucket,
-      ready.objectKey,
-    );
+    const url = await this.urlForReadyAsset(ready.bucket as StorageBucket, ready.objectKey);
     return MediaAssetResponseDto.fromEntity(ready, url);
   }
 
@@ -209,6 +208,7 @@ export class MediaService {
   async getSignedUrlForAsset(assetId: string): Promise<string | null> {
     const asset = await this.media.findById(assetId);
     if (!asset || asset.status !== MediaStatus.ready) return null;
+    if (asset.bucket === 'stories') return null;
     return this.resolveUrl(asset.bucket as StorageBucket, asset.objectKey);
   }
 
@@ -219,7 +219,7 @@ export class MediaService {
     ownerId?: string;
     requesterId?: string;
   }): Promise<string | null> {
-    if (asset.status !== MediaStatus.ready) return null;
+    if (asset.status !== MediaStatus.ready || asset.bucket === 'stories') return null;
     return this.resolveUrl(asset.bucket as StorageBucket, asset.objectKey);
   }
 
@@ -234,9 +234,14 @@ export class MediaService {
     }
     const url =
       asset.status === MediaStatus.ready
-        ? await this.resolveUrl(asset.bucket as StorageBucket, asset.objectKey)
+        ? await this.urlForReadyAsset(asset.bucket as StorageBucket, asset.objectKey)
         : null;
     return MediaAssetResponseDto.fromEntity(asset, url);
+  }
+
+  private urlForReadyAsset(bucket: StorageBucket, objectKey: string): Promise<string | null> {
+    if (bucket === 'stories') return Promise.resolve(null);
+    return this.resolveUrl(bucket, objectKey);
   }
 
   private resolveUrl(

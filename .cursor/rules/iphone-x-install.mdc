@@ -1,0 +1,20 @@
+---
+description: After a completed Mawahib app change is committed or pushed, install it on the connected iPhone X.
+alwaysApply: true
+---
+
+# iPhone X install after app changes
+
+After each completed app change that is committed or pushed, update the installed Mawahib app on the connected iPhone X so it can be tested. When the same batch is committed and pushed, build and install once after both are complete.
+
+- Run the relevant checks and required reviews first.
+- Use the existing local no-push Release configuration: `MAWAHIB_IOS_REMOTE_NOTIFICATIONS=0`, bundle id `com.mawahib.app`, the existing Personal Team, and the hosted API and Supabase configuration. Keep that temporary no-push configuration until an explicit switch to the paid Apple Developer team. When the flag is unset, remote notifications stay enabled.
+- Install in place without deleting the app. Preserve its data where possible. Do not promise that the session survived if that cannot be guaranteed.
+- This instruction authorizes those builds and installations. Do not ask for routine approval each time.
+- For backend-only changes, verify deployment. Rebuild the phone app only when client compatibility requires it.
+- If the phone is disconnected, locked, or signing prevents installation, report that the phone build is behind. Name the latest installed commit and the intended commit, and state what is needed to finish. Do not claim the phone is updated.
+- Report the installed commit, installation and launch result, provisioning expiry, and a short checklist for the changed behavior.
+- Do not sign in, operate accounts, or perform test actions on the user’s behalf.
+- Do not change Voya, Expo Go, simulators, or unrelated Metro sessions. Push sending and permanent deletion remain disabled unless a later instruction explicitly enables them.
+
+Profile Share, including its icon and the header share button, stays visible as a placeholder until the sharing and universal-links milestone. Do not hide it, and do not treat `https://mawahib.app/u/{userId}` as a working profile link.

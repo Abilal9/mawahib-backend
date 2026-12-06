@@ -442,17 +442,81 @@ suite('stories on a disposable database', () => {
     const earlyStory = await publish(early);
     const lateStory = await publish(late);
     const freshStory = await publish(fresh);
+    expect(freshStory.story.id).toBeTruthy();
 
     await stories.recordView(me, earlyStory.story.id);
     await new Promise((resolve) => setTimeout(resolve, 5));
     await stories.recordView(me, lateStory.story.id);
 
+    // Left→right: unseen first, then viewed by completion time (earliest left, latest right).
     const feed = await stories.feed(me, undefined, 20);
     const ids = feed.authors.filter((item) => !item.isSelf).map((item) => item.user.id);
     expect(ids[0]).toBe(fresh);
     expect(ids.slice(1)).toEqual([early, late]);
     expect(feed.authors.find((item) => item.user.id === fresh)?.hasUnviewed).toBe(true);
     expect(feed.authors.find((item) => item.user.id === early)?.hasUnviewed).toBe(false);
+
+    const again = await publish(early);
+    const restored = await stories.feed(me, undefined, 20);
+    expect(restored.authors.find((item) => item.user.id === early)?.hasUnviewed).toBe(true);
+    expect(restored.authors.filter((item) => !item.isSelf).map((item) => item.user.id)[0]).toBe(
+      early,
+    );
+    expect(again.story.id).toBeTruthy();
+  });
+
+  it('continues feed pagination after a self-only page and pages equal viewer timestamps', async () => {
+    const me = await person('page-me');
+    const peer = await person('page-peer');
+    await connect(me, peer);
+    await publish(me);
+    const peerStory = await publish(peer);
+
+    const first = await stories.feed(me, undefined, 1);
+    expect(first.authors).toHaveLength(1);
+    expect(first.authors[0]?.isSelf).toBe(true);
+    expect(first.nextCursor).toBeTruthy();
+
+    const second = await stories.feed(me, first.nextCursor ?? undefined, 10);
+    expect(second.authors.some((item) => item.user.id === peer)).toBe(true);
+    expect(second.authors.every((item) => !item.isSelf)).toBe(true);
+
+    const other = await person('page-other');
+    await connect(me, other);
+    await stories.recordView(peer, (await publish(me)).story.id);
+    // Force equal viewed_at for stable keyset pagination.
+    const storyId = peerStory.story.id;
+    await stories.recordView(other, storyId).catch(async () => {
+      // other is not connected to peer; use me's story viewers instead
+    });
+    const mine = await publish(me);
+    await stories.recordView(peer, mine.story.id);
+    await stories.recordView(other, mine.story.id);
+    await prisma.$executeRaw`
+      UPDATE story_views
+      SET viewed_at = date_trunc('milliseconds', timestamptz '2026-01-01 00:00:00+00')
+      WHERE story_id = ${mine.story.id}::uuid
+    `;
+    const pageOne = await stories.listViewers(me, mine.story.id, undefined, 1);
+    expect(pageOne.items).toHaveLength(1);
+    expect(pageOne.hasMore).toBe(true);
+    const pageTwo = await stories.listViewers(me, mine.story.id, pageOne.nextCursor ?? undefined, 1);
+    expect(pageTwo.items).toHaveLength(1);
+    expect(pageTwo.items[0]?.user.id).not.toBe(pageOne.items[0]?.user.id);
+    expect(new Set([pageOne.items[0]?.user.id, pageTwo.items[0]?.user.id]).size).toBe(2);
+
+    await Promise.all([
+      stories.recordView(me, peerStory.story.id),
+      stories.recordView(me, peerStory.story.id),
+      stories.recordView(me, peerStory.story.id),
+    ]);
+    expect(
+      await prisma.storyView.count({ where: { storyId: peerStory.story.id, viewerId: me } }),
+    ).toBe(1);
+    await expect(stories.recordView(peer, peerStory.story.id)).resolves.toBeUndefined();
+    expect(
+      await prisma.storyView.count({ where: { storyId: peerStory.story.id, viewerId: peer } }),
+    ).toBe(0);
   });
 
 });

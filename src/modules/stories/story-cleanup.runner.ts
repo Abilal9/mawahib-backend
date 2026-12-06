@@ -38,6 +38,7 @@ export class StoryCleanupRunner implements OnModuleInit, OnModuleDestroy {
   }
 
   async runOnce(client: StorageClient = this.supabase): Promise<void> {
+    await this.purgeExpiredViews();
     for (let index = 0; index < BATCH; index += 1) {
       const story = await this.reserveStory();
       if (story === 'protected') continue;
@@ -48,6 +49,29 @@ export class StoryCleanupRunner implements OnModuleInit, OnModuleDestroy {
       const asset = await this.reserveAbandoned();
       if (!asset) break;
       await this.removeAbandoned(asset, client);
+    }
+  }
+
+  /**
+   * Drop view rows once a story leaves the live set. Views are not kept for
+   * report evidence — image evidence and viewer tracking are separate.
+   */
+  private async purgeExpiredViews(): Promise<void> {
+    for (let batch = 0; batch < 10; batch += 1) {
+      const deleted = await this.prisma.$executeRaw`
+        DELETE FROM story_views WHERE ctid IN (
+          SELECT v.ctid
+          FROM story_views v
+          JOIN stories s ON s.id = v.story_id
+          JOIN users u ON u.id = s.author_id
+          WHERE s.expires_at <= now()
+             OR s.deleted_at IS NOT NULL
+             OR s.media_removal_reserved_at IS NOT NULL
+             OR u.deleted_at IS NOT NULL
+          LIMIT 5000
+        )
+      `;
+      if (Number(deleted) === 0) break;
     }
   }
 

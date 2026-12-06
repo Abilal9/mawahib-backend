@@ -465,6 +465,9 @@ async function removePersonalContent(
   await tx.postLike.deleteMany({ where: { userId } });
   await tx.postSave.deleteMany({ where: { userId } });
   await tx.postComment.deleteMany({ where: { authorId: userId } });
+  // Author-side story views leave with the story audience; viewer-side rows
+  // stay until those stories expire and show as Deleted user.
+  await tx.storyView.deleteMany({ where: { story: { authorId: userId } } });
   const posts = await tx.post.findMany({ where: { authorId: userId }, select: { id: true } });
   if (posts.length) {
     await tx.post.deleteMany({ where: { id: { in: posts.map((row) => row.id) } } });

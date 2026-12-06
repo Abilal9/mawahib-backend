@@ -62,6 +62,25 @@ export class StoriesController {
     await this.stories.remove(user.sub, id);
   }
 
+  @Post(':id/views')
+  @HttpCode(204)
+  async recordView(
+    @CurrentUser() user: JwtPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    await this.stories.recordView(user.sub, id);
+  }
+
+  @Get(':id/viewers')
+  listViewers(
+    @CurrentUser() user: JwtPayload,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query('cursor') cursor?: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.stories.listViewers(user.sub, id, cursor, Number(limit));
+  }
+
   @Get(':id/media')
   async media(
     @CurrentUser() user: JwtPayload,

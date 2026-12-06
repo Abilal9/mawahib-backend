@@ -371,4 +371,88 @@ suite('stories on a disposable database', () => {
       'stories_cleanup_pending_idx',
     ]);
   });
+
+  it('records unique views, rings, ordering, and author-only viewer lists', async () => {
+    const author = await person('view-author');
+    const first = await person('view-first');
+    const second = await person('view-second');
+    const stranger = await person('view-stranger');
+    await connect(author, first);
+    await connect(author, second);
+
+    const older = await publish(author);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const newer = await publish(author);
+
+    await expect(stories.recordView(author, newer.story.id)).resolves.toBeUndefined();
+    expect(await prisma.storyView.count({ where: { storyId: newer.story.id } })).toBe(0);
+
+    await stories.recordView(first, older.story.id);
+    await stories.recordView(first, older.story.id);
+    expect(await prisma.storyView.count({ where: { storyId: older.story.id, viewerId: first } })).toBe(1);
+
+    await expect(stories.recordView(stranger, older.story.id)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(stories.listViewers(first, older.story.id, undefined, 20)).rejects.toBeInstanceOf(NotFoundException);
+
+    const partial = await stories.feed(first, undefined, 20);
+    const authorCard = partial.authors.find((item) => item.user.id === author);
+    expect(authorCard?.hasUnviewed).toBe(true);
+
+    await stories.recordView(first, newer.story.id);
+    const complete = await stories.feed(first, undefined, 20);
+    expect(complete.authors.find((item) => item.user.id === author)?.hasUnviewed).toBe(false);
+
+    const authorList = await stories.listAuthor(author, author);
+    expect(authorList.items.find((item) => item.id === older.story.id)?.viewCount).toBe(1);
+    expect(authorList.items.find((item) => item.id === older.story.id)?.viewedByMe).toBeUndefined();
+
+    const viewers = await stories.listViewers(author, older.story.id, undefined, 20);
+    expect(viewers.viewCount).toBe(1);
+    expect(viewers.items[0]?.user.id).toBe(first);
+    expect(viewers.items[0]?.user.profileNavigable).toBe(true);
+
+    await prisma.user.update({
+      where: { id: first },
+      data: { deletedAt: new Date(), displayName: 'Deleted user' },
+    });
+    const deletedViewers = await stories.listViewers(author, older.story.id, undefined, 20);
+    expect(deletedViewers.items[0]?.user.displayName).toBe('Deleted user');
+    expect(deletedViewers.items[0]?.user.avatarUrl).toBeNull();
+    expect(deletedViewers.items[0]?.user.deleted).toBe(true);
+    expect(deletedViewers.items[0]?.user.profileNavigable).toBe(false);
+
+    await stories.remove(author, older.story.id);
+    expect(await prisma.storyView.count({ where: { storyId: older.story.id } })).toBe(0);
+
+    await shiftExpiry(newer.story.id, '-1 minute');
+    await stories.recordView(second, newer.story.id).catch(() => undefined);
+    await cleanup.runOnce(storage);
+    expect(await prisma.storyView.count({ where: { storyId: newer.story.id } })).toBe(0);
+  });
+
+  it('orders fully viewed authors after unviewed with deterministic completion order', async () => {
+    const me = await person('order-me');
+    const early = await person('order-early');
+    const late = await person('order-late');
+    const fresh = await person('order-fresh');
+    await connect(me, early);
+    await connect(me, late);
+    await connect(me, fresh);
+
+    const earlyStory = await publish(early);
+    const lateStory = await publish(late);
+    const freshStory = await publish(fresh);
+
+    await stories.recordView(me, earlyStory.story.id);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await stories.recordView(me, lateStory.story.id);
+
+    const feed = await stories.feed(me, undefined, 20);
+    const ids = feed.authors.filter((item) => !item.isSelf).map((item) => item.user.id);
+    expect(ids[0]).toBe(fresh);
+    expect(ids.slice(1)).toEqual([early, late]);
+    expect(feed.authors.find((item) => item.user.id === fresh)?.hasUnviewed).toBe(true);
+    expect(feed.authors.find((item) => item.user.id === early)?.hasUnviewed).toBe(false);
+  });
+
 });

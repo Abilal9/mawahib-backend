@@ -28,45 +28,93 @@ export class StoriesService {
 
   async feed(viewerId: string, cursor: string | undefined, limitInput: number) {
     const limit = clampLimit(limitInput);
-    const parsed = decodeCursor(cursor);
+    const parsed = decodeFeedCursor(cursor);
     const rows = await this.prisma.$queryRaw<FeedRow[]>`
       WITH visible AS (
         SELECT s.author_id,
                count(*)::int AS story_count,
                max(s.published_at) AS latest_published_at,
-               bool_or(s.staff_hidden_at IS NOT NULL) AS has_hidden
+               bool_or(s.staff_hidden_at IS NOT NULL) AS has_hidden,
+               count(v.story_id)::int AS viewed_count,
+               max(v.viewed_at) AS completed_at,
+               min(s.expires_at) AS earliest_expires_at
         FROM stories s
         JOIN users author ON author.id = s.author_id
+        LEFT JOIN story_views v
+          ON v.story_id = s.id AND v.viewer_id = ${viewerId}::uuid
         WHERE ${storyVisibleSql(viewerId)}
         GROUP BY s.author_id
+      ),
+      ranked AS (
+        SELECT author_id,
+               story_count,
+               latest_published_at,
+               has_hidden,
+               viewed_count,
+               CASE
+                 WHEN author_id = ${viewerId}::uuid THEN 0
+                 WHEN viewed_count < story_count THEN 1
+                 ELSE 2
+               END AS section,
+               CASE
+                 WHEN author_id <> ${viewerId}::uuid AND viewed_count >= story_count
+                 THEN completed_at
+                 ELSE NULL
+               END AS completed_at,
+               earliest_expires_at
+        FROM visible
       )
-      SELECT v.author_id::text AS author_id,
-             v.story_count,
-             v.latest_published_at,
-             v.has_hidden,
+      SELECT r.author_id::text AS author_id,
+             r.story_count,
+             r.latest_published_at,
+             r.has_hidden,
+             r.viewed_count,
+             r.section,
+             r.completed_at,
+             r.earliest_expires_at,
              u.display_name,
              p.avatar_url,
              now() AS server_now
-      FROM visible v
-      JOIN users u ON u.id = v.author_id
+      FROM ranked r
+      JOIN users u ON u.id = r.author_id
       LEFT JOIN profiles p ON p.user_id = u.id
       WHERE (
         ${parsed?.at ?? null}::timestamptz IS NULL
         OR (
-          v.author_id <> ${viewerId}::uuid
-          AND (v.latest_published_at, v.author_id) < (${parsed?.at ?? null}::timestamptz, ${parsed?.id ?? null}::uuid)
+          ${parsed?.s ?? 1} = 1
+          AND (
+            (r.section = 1 AND (r.latest_published_at, r.author_id) < (${parsed?.at ?? null}::timestamptz, ${parsed?.id ?? null}::uuid))
+            OR r.section = 2
+          )
+        )
+        OR (
+          ${parsed?.s ?? 1} = 2
+          AND r.section = 2
+          AND (r.completed_at, r.author_id) > (${parsed?.at ?? null}::timestamptz, ${parsed?.id ?? null}::uuid)
         )
       )
-      ORDER BY (v.author_id = ${viewerId}::uuid) DESC, v.latest_published_at DESC, v.author_id DESC
+      ORDER BY r.section ASC,
+               CASE WHEN r.section = 1 THEN r.latest_published_at END DESC NULLS LAST,
+               CASE WHEN r.section = 1 THEN r.author_id END DESC NULLS LAST,
+               CASE WHEN r.section = 2 THEN r.completed_at END ASC NULLS LAST,
+               CASE WHEN r.section = 2 THEN r.author_id END ASC NULLS LAST
       LIMIT ${limit + 1}
     `;
     const page = rows.slice(0, limit);
-    const last = page[page.length - 1];
-    const more = rows.length > limit && last && last.author_id !== viewerId;
+    const lastNonSelf = [...page].reverse().find((row) => row.section !== 0) ?? null;
+    const more = rows.length > limit;
     const serverNow = rows[0]?.server_now
       ?? (await this.prisma.$queryRaw<Array<{ now: Date }>>`SELECT now() AS now`)[0].now;
+    const nextExpiry = page
+      .map((row) => row.earliest_expires_at)
+      .filter((value): value is Date => value != null)
+      .sort((a, b) => a.getTime() - b.getTime())[0];
+    // Cursor keys off the last non-self author so a page that is only the
+    // viewer's own card (or ends with it under a tiny limit) can still continue.
+    const cursorRow = lastNonSelf ?? (more ? page[page.length - 1] : null);
     return {
       serverNow: serverNow.toISOString(),
+      nextExpiryAt: nextExpiry ? nextExpiry.toISOString() : null,
       authors: page.map((row) => ({
         user: {
           id: row.author_id,
@@ -77,10 +125,26 @@ export class StoriesService {
         storyCount: row.story_count,
         latestPublishedAt: row.latest_published_at.toISOString(),
         hasHidden: row.author_id === viewerId ? row.has_hidden : undefined,
+        hasUnviewed:
+          row.author_id === viewerId ? undefined : row.viewed_count < row.story_count,
       })),
-      nextCursor: more
-        ? encodeCursor(last.latest_published_at.toISOString(), last.author_id)
-        : null,
+      nextCursor:
+        more && cursorRow && cursorRow.section !== 0
+          ? encodeFeedCursor(
+              cursorRow.section,
+              cursorRow.section === 2
+                ? (cursorRow.completed_at ?? cursorRow.latest_published_at).toISOString()
+                : cursorRow.latest_published_at.toISOString(),
+              cursorRow.author_id,
+            )
+          : more && !lastNonSelf
+            // Self-only page under a tiny limit: continue into every non-self section.
+            ? encodeFeedCursor(
+                1,
+                '9999-12-31T23:59:59.999Z',
+                'ffffffff-ffff-ffff-ffff-ffffffffffff',
+              )
+            : null,
     };
   }
 
@@ -93,10 +157,19 @@ export class StoriesService {
              s.author_id::text AS author_id,
              a.width,
              a.height,
+             (v.story_id IS NOT NULL) AS viewed_by_me,
+             (
+               SELECT count(*)::int FROM story_views sv WHERE sv.story_id = s.id
+             ) AS view_count,
+             author.display_name,
+             p.avatar_url,
              now() AS server_now
       FROM stories s
       JOIN users author ON author.id = s.author_id
       JOIN media_assets a ON a.id = s.media_asset_id
+      LEFT JOIN profiles p ON p.user_id = author.id
+      LEFT JOIN story_views v
+        ON v.story_id = s.id AND v.viewer_id = ${viewerId}::uuid
       WHERE s.author_id = ${authorId}::uuid
         AND ${storyVisibleSql(viewerId)}
       ORDER BY s.published_at ASC, s.id ASC
@@ -105,17 +178,28 @@ export class StoriesService {
     const clock = serverNow
       ? serverNow
       : (await this.prisma.$queryRaw<Array<{ now: Date }>>`SELECT now() AS now`)[0].now;
+    const isAuthor = authorId === viewerId;
+    const author = rows[0]
+      ? {
+          id: rows[0].author_id,
+          displayName: rows[0].display_name,
+          avatarUrl: rows[0].avatar_url,
+        }
+      : null;
     return {
       serverNow: clock.toISOString(),
+      author,
       items: rows.map((row) => ({
         id: row.id,
         publishedAt: row.published_at.toISOString(),
         expiresAt: row.expires_at.toISOString(),
         width: row.width,
         height: row.height,
-        staffHidden: row.author_id === viewerId ? row.staff_hidden_at != null : undefined,
-        canDelete: row.author_id === viewerId,
-        canReport: row.author_id !== viewerId,
+        staffHidden: isAuthor ? row.staff_hidden_at != null : undefined,
+        canDelete: isAuthor,
+        canReport: !isAuthor,
+        viewedByMe: isAuthor ? undefined : Boolean(row.viewed_by_me),
+        viewCount: isAuthor ? row.view_count : undefined,
       })),
     };
   }
@@ -228,7 +312,121 @@ export class StoriesService {
         SET deleted_at = now(), updated_at = now()
         WHERE id = ${storyId}::uuid AND deleted_at IS NULL
       `;
+      await tx.$executeRaw`
+        DELETE FROM story_views WHERE story_id = ${storyId}::uuid
+      `;
     });
+  }
+
+  /**
+   * Records a first view after the client has displayed the image.
+   * Author self-views are accepted as 204 with no insert.
+   */
+  async recordView(viewerId: string, storyId: string): Promise<void> {
+    const authorRows = await this.prisma.$queryRaw<Array<{ author_id: string }>>`
+      SELECT author_id::text AS author_id FROM stories WHERE id = ${storyId}::uuid
+    `;
+    const authorId = authorRows[0]?.author_id;
+    if (!authorId) throw new NotFoundException('Story not found');
+    if (authorId === viewerId) return;
+
+    const outcome = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`
+      WITH eligible AS (
+        SELECT s.id
+        FROM stories s
+        JOIN users author ON author.id = s.author_id
+        JOIN media_assets a ON a.id = s.media_asset_id
+        WHERE s.id = ${storyId}::uuid
+          AND s.author_id <> ${viewerId}::uuid
+          AND a.deleted_at IS NULL
+          AND a.status = 'ready'
+          AND ${storyVisibleSql(viewerId)}
+        FOR SHARE OF s
+      ),
+      ins AS (
+        INSERT INTO story_views (story_id, viewer_id)
+        SELECT id, ${viewerId}::uuid FROM eligible
+        ON CONFLICT (story_id, viewer_id) DO NOTHING
+      )
+      SELECT EXISTS (SELECT 1 FROM eligible) AS ok
+    `;
+    if (!outcome[0]?.ok) {
+      throw new NotFoundException('Story not found');
+    }
+  }
+
+  async listViewers(
+    authorId: string,
+    storyId: string,
+    cursor: string | undefined,
+    limitInput: number,
+  ) {
+    const limit = clampLimit(limitInput);
+    const parsed = decodeViewerCursor(cursor);
+    const live = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT s.id::text AS id
+      FROM stories s
+      JOIN users author ON author.id = s.author_id
+      WHERE s.id = ${storyId}::uuid
+        AND s.author_id = ${authorId}::uuid
+        AND ${storyVisibleSql(authorId)}
+    `;
+    if (!live[0]) throw new NotFoundException('Story not found');
+
+    const countRows = await this.prisma.$queryRaw<Array<{ count: number }>>`
+      SELECT count(*)::int AS count
+      FROM story_views
+      WHERE story_id = ${storyId}::uuid
+    `;
+    const viewCount = countRows[0]?.count ?? 0;
+
+    const rows = await this.prisma.$queryRaw<ViewerRow[]>`
+      SELECT v.viewer_id::text AS viewer_id,
+             v.viewed_at,
+             u.display_name,
+             u.deleted_at,
+             p.avatar_url,
+             EXISTS (
+               SELECT 1 FROM user_blocks b
+               WHERE b.unblocked_at IS NULL
+                 AND (
+                   (b.blocker_user_id = ${authorId}::uuid AND b.blocked_user_id = v.viewer_id)
+                   OR (b.blocker_user_id = v.viewer_id AND b.blocked_user_id = ${authorId}::uuid)
+                 )
+             ) AS blocked
+      FROM story_views v
+      JOIN users u ON u.id = v.viewer_id
+      LEFT JOIN profiles p ON p.user_id = u.id
+      WHERE v.story_id = ${storyId}::uuid
+        AND (
+          ${parsed?.at ?? null}::timestamptz IS NULL
+          OR (v.viewed_at, v.viewer_id) < (${parsed?.at ?? null}::timestamptz, ${parsed?.id ?? null}::uuid)
+        )
+      ORDER BY v.viewed_at DESC, v.viewer_id DESC
+      LIMIT ${limit + 1}
+    `;
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
+    const more = rows.length > limit;
+    return {
+      viewCount,
+      items: page.map((row) => {
+        const deleted = row.deleted_at != null;
+        return {
+          user: {
+            id: row.viewer_id,
+            displayName: deleted ? 'Deleted user' : row.display_name,
+            avatarUrl: deleted ? null : row.avatar_url,
+            deleted,
+            profileNavigable: !deleted && !row.blocked,
+          },
+        };
+      }),
+      nextCursor: more && last
+        ? encodeViewerCursor(last.viewed_at.toISOString(), last.viewer_id)
+        : null,
+      hasMore: more,
+    };
   }
 
   async readMedia(viewerId: string, storyId: string): Promise<StoryBytes> {
@@ -310,21 +508,59 @@ function clampLimit(value: number): number {
   return Math.min(50, Math.max(1, Math.trunc(value)));
 }
 
-function encodeCursor(at: string, id: string): string {
+function encodeFeedCursor(section: number, at: string, id: string): string {
+  return Buffer.from(JSON.stringify({ s: section, at, id }), 'utf8').toString('base64url');
+}
+
+function decodeFeedCursor(
+  value: string | undefined,
+): { s: number; at: string; id: string } | null {
+  if (!value) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as {
+      s?: number;
+      at?: string;
+      id?: string;
+    };
+    if (!parsed.at || !parsed.id || !/^[0-9a-f-]{36}$/i.test(parsed.id)) {
+      throw new Error('bad cursor');
+    }
+    if (Number.isNaN(new Date(parsed.at).getTime())) throw new Error('bad cursor');
+    const section = parsed.s === 2 ? 2 : 1;
+    return { s: section, at: parsed.at, id: parsed.id };
+  } catch {
+    throw new BadRequestException({
+      statusCode: 400,
+      code: 'BAD_CURSOR',
+      message: 'That page is not valid.',
+    });
+  }
+}
+
+function encodeViewerCursor(at: string, id: string): string {
   return Buffer.from(JSON.stringify({ at, id }), 'utf8').toString('base64url');
 }
 
-function decodeCursor(value: string | undefined): { at: string; id: string } | null {
+function decodeViewerCursor(
+  value: string | undefined,
+): { at: string; id: string } | null {
   if (!value) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as { at?: string; id?: string };
+    const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as {
+      at?: string;
+      id?: string;
+    };
     if (!parsed.at || !parsed.id || !/^[0-9a-f-]{36}$/i.test(parsed.id)) {
       throw new Error('bad cursor');
     }
     if (Number.isNaN(new Date(parsed.at).getTime())) throw new Error('bad cursor');
     return { at: parsed.at, id: parsed.id };
   } catch {
-    throw new BadRequestException({ statusCode: 400, code: 'BAD_CURSOR', message: 'That page is not valid.' });
+    throw new BadRequestException({
+      statusCode: 400,
+      code: 'BAD_CURSOR',
+      message: 'That page is not valid.',
+    });
   }
 }
 
@@ -333,6 +569,10 @@ type FeedRow = {
   story_count: number;
   latest_published_at: Date;
   has_hidden: boolean;
+  viewed_count: number;
+  section: number;
+  completed_at: Date | null;
+  earliest_expires_at: Date;
   display_name: string;
   avatar_url: string | null;
   server_now: Date;
@@ -346,5 +586,18 @@ type AuthorRow = {
   author_id: string;
   width: number | null;
   height: number | null;
+  viewed_by_me: boolean;
+  view_count: number;
+  display_name: string;
+  avatar_url: string | null;
   server_now: Date;
+};
+
+type ViewerRow = {
+  viewer_id: string;
+  viewed_at: Date;
+  display_name: string;
+  deleted_at: Date | null;
+  avatar_url: string | null;
+  blocked: boolean;
 };

@@ -460,6 +460,7 @@ model User {
   blocksMade                 UserBlock[]              @relation("UserBlockBlocker")
   blocksReceived             UserBlock[]              @relation("UserBlockBlocked")
   stories                    Story[]                  @relation("StoryAuthor")
+  storyViews                 StoryView[]
 
   @@index([accountType])
   @@map("users")
@@ -1579,9 +1580,27 @@ model Story {
 
   author     User       @relation("StoryAuthor", fields: [authorId], references: [id], onDelete: Restrict)
   mediaAsset MediaAsset @relation(fields: [mediaAssetId], references: [id], onDelete: Restrict)
+  views      StoryView[]
 
   @@unique([authorId, clientKey], map: "stories_author_client_key_key")
   @@map("stories")
+}
+
+/// First successful display of a live story by a non-author viewer.
+/// Identity is joined live from users/profiles — no name snapshots.
+model StoryView {
+  storyId  String   @map("story_id") @db.Uuid
+  viewerId String   @map("viewer_id") @db.Uuid
+  /// Millisecond precision so keyset cursors round-trip exactly from JS Dates.
+  viewedAt DateTime @default(now()) @map("viewed_at") @db.Timestamptz(3)
+
+  story  Story @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  viewer User  @relation(fields: [viewerId], references: [id], onDelete: Cascade)
+
+  @@id([storyId, viewerId])
+  @@index([storyId, viewedAt(sort: Desc), viewerId(sort: Desc)], map: "story_views_story_order_idx")
+  @@index([viewerId], map: "story_views_viewer_idx")
+  @@map("story_views")
 }
 
 /// Product reports for staff review. Reporter comes from the product JWT.

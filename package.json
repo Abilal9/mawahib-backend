@@ -26,6 +26,7 @@
     "prisma:deploy": "prisma migrate deploy",
     "staff:provision-pending": "node scripts/provision-pending-staff.js",
     "seed:dev": "ts-node --transpile-only prisma/seed-dev.ts",
+    "check:env-isolation": "node scripts/check-env-isolation.mjs",
     "postinstall": "prisma generate"
   },
   "dependencies": {

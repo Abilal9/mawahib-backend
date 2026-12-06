@@ -13,6 +13,7 @@ async function bootstrap() {
 
   const envSnapshot: Env = {
     NODE_ENV: config.get('NODE_ENV', { infer: true }),
+    MAWAHIB_DEPLOY_ENV: config.get('MAWAHIB_DEPLOY_ENV', { infer: true }),
     PORT: config.get('PORT', { infer: true }),
     CORS_ORIGINS: config.get('CORS_ORIGINS', { infer: true }),
     SUPABASE_PROJECT_ID: config.get('SUPABASE_PROJECT_ID', { infer: true }),
@@ -24,6 +25,10 @@ async function bootstrap() {
     DATABASE_URL: config.get('DATABASE_URL', { infer: true }),
     SUPABASE_JWT_SECRET: config.get('SUPABASE_JWT_SECRET', { infer: true }),
     SUPABASE_JWT_JWKS_URL: config.get('SUPABASE_JWT_JWKS_URL', { infer: true }),
+    STAFF_SUPABASE_URL: config.get('STAFF_SUPABASE_URL', { infer: true }),
+    STAFF_SUPABASE_JWKS_URL: config.get('STAFF_SUPABASE_JWKS_URL', {
+      infer: true,
+    }),
     ENABLE_DEV_START_WORK: config.get('ENABLE_DEV_START_WORK', { infer: true }),
     PAYMENT_PROVIDER: config.get('PAYMENT_PROVIDER', { infer: true }),
     INVOICE_PROVIDER: config.get('INVOICE_PROVIDER', { infer: true }),

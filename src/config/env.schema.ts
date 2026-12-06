@@ -10,6 +10,16 @@ import {
   PUBLIC_RATE_MIN_REFILL_PER_SECOND,
   type PublicClientAddressMode,
 } from '../common/rate-limit/public-rate-limit.constants';
+import {
+  hostnameOf,
+  isLocalhostHost,
+  mentionsStagingProduct,
+  mentionsStagingStaff,
+  STAGING_PRODUCT_SUPABASE_REF,
+  STAGING_STAFF_SUPABASE_REF,
+  supabaseProjectRefFromDatabaseUrl,
+  supabaseProjectRefFromHost,
+} from './known-staging';
 
 const emptyToUndefined = (value: unknown) =>
   value === '' || value === undefined || value === null ? undefined : value;
@@ -40,6 +50,15 @@ export const envSchema = z.object({
   NODE_ENV: z
     .enum(['development', 'production', 'test'])
     .default('development'),
+  /**
+   * Logical stack label. Unrelated to Nest NODE_ENV.
+   * Unset is treated as staging so the current shared Railway service keeps
+   * booting without a new required variable.
+   */
+  MAWAHIB_DEPLOY_ENV: z.preprocess(
+    emptyToUndefined,
+    z.enum(['staging', 'production']).optional(),
+  ),
   PORT: z.coerce.number().int().positive().default(3000),
   CORS_ORIGINS: z
     .string()
@@ -140,6 +159,8 @@ export function validateEnv(config: Record<string, unknown>): Env {
     }
   }
 
+  assertDeployEnvIsolation(env);
+
   if (env.NODE_ENV !== 'test') {
     const missing = REQUIRED_IN_RUNTIME.filter((key) => !env[key]);
     if (missing.length > 0) {
@@ -233,6 +254,8 @@ export function describeEnvPresence(env: Env): string[] {
     `${key}: ${configured ? 'configured' : 'missing'}`;
 
   return [
+    `MAWAHIB_DEPLOY_ENV: ${env.MAWAHIB_DEPLOY_ENV ?? 'unset(staging)'}`,
+    `NODE_ENV: ${env.NODE_ENV}`,
     line('SUPABASE_PROJECT_ID', Boolean(env.SUPABASE_PROJECT_ID)),
     line('SUPABASE_URL', Boolean(env.SUPABASE_URL)),
     line('SUPABASE_PUBLISHABLE_KEY', Boolean(env.SUPABASE_PUBLISHABLE_KEY)),
@@ -240,6 +263,8 @@ export function describeEnvPresence(env: Env): string[] {
     line('DATABASE_URL', Boolean(env.DATABASE_URL)),
     line('SUPABASE_JWT_SECRET', Boolean(env.SUPABASE_JWT_SECRET)),
     line('SUPABASE_JWT_JWKS_URL', Boolean(env.SUPABASE_JWT_JWKS_URL)),
+    line('STAFF_SUPABASE_URL', Boolean(env.STAFF_SUPABASE_URL)),
+    line('STAFF_SUPABASE_JWKS_URL', Boolean(env.STAFF_SUPABASE_JWKS_URL)),
     line('ENABLE_DEV_START_WORK', env.ENABLE_DEV_START_WORK === true),
     `PAYMENT_PROVIDER: ${env.PAYMENT_PROVIDER}`,
     `INVOICE_PROVIDER: ${env.INVOICE_PROVIDER}`,
@@ -253,4 +278,120 @@ export function describeEnvPresence(env: Env): string[] {
     `PUBLIC_RATE_BURST: ${env.PUBLIC_RATE_BURST}`,
     `PUBLIC_RATE_REFILL_PER_SECOND: ${env.PUBLIC_RATE_REFILL_PER_SECOND}`,
   ];
+}
+
+/**
+ * Fail closed only when MAWAHIB_DEPLOY_ENV=production.
+ * Unset / staging keeps the current shared stack bootable.
+ * Matching fingerprints is a safeguard, not proof of full isolation.
+ */
+function assertDeployEnvIsolation(env: z.infer<typeof envSchema>): void {
+  if (env.MAWAHIB_DEPLOY_ENV !== 'production') return;
+
+  const productHost = hostnameOf(env.SUPABASE_URL);
+  if (!env.SUPABASE_URL || !productHost || isLocalhostHost(productHost)) {
+    throw new Error(
+      'MAWAHIB_DEPLOY_ENV=production requires a non-localhost SUPABASE_URL for the production product project.',
+    );
+  }
+  if (
+    env.SUPABASE_PROJECT_ID === STAGING_PRODUCT_SUPABASE_REF ||
+    mentionsStagingProduct(env.SUPABASE_URL) ||
+    mentionsStagingProduct(env.SUPABASE_PROJECT_ID) ||
+    mentionsStagingProduct(env.DATABASE_URL) ||
+    mentionsStagingProduct(env.SUPABASE_JWT_JWKS_URL)
+  ) {
+    throw new Error(
+      'MAWAHIB_DEPLOY_ENV=production refuses the known staging product Supabase project or API host. ' +
+        'Point product Auth, Storage, JWKS, and DATABASE_URL at the production project.',
+    );
+  }
+
+  const dbHost = hostnameOf(env.DATABASE_URL);
+  if (dbHost && isLocalhostHost(dbHost)) {
+    throw new Error(
+      'MAWAHIB_DEPLOY_ENV=production refuses a localhost DATABASE_URL.',
+    );
+  }
+
+  assertAlignedProductRefs(env);
+
+  if (env.STAFF_SUPABASE_URL) {
+    const staffHost = hostnameOf(env.STAFF_SUPABASE_URL);
+    if (!staffHost || isLocalhostHost(staffHost)) {
+      throw new Error(
+        'MAWAHIB_DEPLOY_ENV=production requires a non-localhost STAFF_SUPABASE_URL when staff auth is configured.',
+      );
+    }
+    if (
+      mentionsStagingStaff(env.STAFF_SUPABASE_URL) ||
+      mentionsStagingStaff(env.STAFF_SUPABASE_JWKS_URL)
+    ) {
+      throw new Error(
+        `MAWAHIB_DEPLOY_ENV=production refuses the known staging staff Auth project (${STAGING_STAFF_SUPABASE_REF}). ` +
+          'Use a production staff issuer or leave staff unset until provisioned.',
+      );
+    }
+    assertAlignedStaffRefs(env);
+  }
+}
+
+function assertAlignedProductRefs(env: z.infer<typeof envSchema>): void {
+  const projectId = env.SUPABASE_PROJECT_ID?.trim().toLowerCase();
+  if (!projectId) {
+    throw new Error(
+      'MAWAHIB_DEPLOY_ENV=production requires SUPABASE_PROJECT_ID for the production product project.',
+    );
+  }
+  const urlRef = supabaseProjectRefFromHost(hostnameOf(env.SUPABASE_URL));
+  if (!urlRef) {
+    throw new Error(
+      'MAWAHIB_DEPLOY_ENV=production requires a recognizable SUPABASE_URL host (*.supabase.co).',
+    );
+  }
+  if (urlRef !== projectId) {
+    throw new Error(
+      'MAWAHIB_DEPLOY_ENV=production requires SUPABASE_URL to match SUPABASE_PROJECT_ID.',
+    );
+  }
+  const dbRef = supabaseProjectRefFromDatabaseUrl(env.DATABASE_URL);
+  if (!dbRef) {
+    throw new Error(
+      'MAWAHIB_DEPLOY_ENV=production requires a recognizable DATABASE_URL host or pooler username for the product project.',
+    );
+  }
+  if (dbRef !== projectId) {
+    throw new Error(
+      'MAWAHIB_DEPLOY_ENV=production requires DATABASE_URL to belong to the same product project as SUPABASE_PROJECT_ID.',
+    );
+  }
+  if (env.SUPABASE_JWT_JWKS_URL) {
+    const jwksRef = supabaseProjectRefFromHost(
+      hostnameOf(env.SUPABASE_JWT_JWKS_URL),
+    );
+    if (!jwksRef || jwksRef !== projectId) {
+      throw new Error(
+        'MAWAHIB_DEPLOY_ENV=production requires SUPABASE_JWT_JWKS_URL host to match SUPABASE_PROJECT_ID.',
+      );
+    }
+  }
+}
+
+function assertAlignedStaffRefs(env: z.infer<typeof envSchema>): void {
+  const staffRef = supabaseProjectRefFromHost(hostnameOf(env.STAFF_SUPABASE_URL));
+  if (!staffRef) {
+    throw new Error(
+      'MAWAHIB_DEPLOY_ENV=production requires a recognizable STAFF_SUPABASE_URL host (*.supabase.co).',
+    );
+  }
+  if (env.STAFF_SUPABASE_JWKS_URL) {
+    const jwksRef = supabaseProjectRefFromHost(
+      hostnameOf(env.STAFF_SUPABASE_JWKS_URL),
+    );
+    if (!jwksRef || jwksRef !== staffRef) {
+      throw new Error(
+        'MAWAHIB_DEPLOY_ENV=production requires STAFF_SUPABASE_JWKS_URL host to match STAFF_SUPABASE_URL.',
+      );
+    }
+  }
 }

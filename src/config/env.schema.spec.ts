@@ -198,4 +198,136 @@ describe('validateEnv payment provider guard', () => {
       }),
     ).toThrow(/different issuer and JWKS/);
   });
+
+  it('keeps current staging bootable when MAWAHIB_DEPLOY_ENV is unset', () => {
+    const env = validateEnv({
+      ...runtime,
+      NODE_ENV: 'production',
+      PAYMENT_PROVIDER: 'mock',
+      INVOICE_PROVIDER: 'mock',
+      ALLOW_SIMULATED_FINANCIAL_PROVIDERS: 'true',
+      SUPABASE_PROJECT_ID: 'mrtsjgrsponzqrzptymg',
+      SUPABASE_URL: 'https://mrtsjgrsponzqrzptymg.supabase.co',
+      STAFF_SUPABASE_URL: 'https://rjqazivpwvhztgfbqjkq.supabase.co',
+    });
+    expect(env.MAWAHIB_DEPLOY_ENV).toBeUndefined();
+  });
+
+  it('accepts an explicit staging label with the known staging product project', () => {
+    const env = validateEnv({
+      ...runtime,
+      NODE_ENV: 'development',
+      MAWAHIB_DEPLOY_ENV: 'staging',
+      SUPABASE_PROJECT_ID: 'mrtsjgrsponzqrzptymg',
+      SUPABASE_URL: 'https://mrtsjgrsponzqrzptymg.supabase.co',
+    });
+    expect(env.MAWAHIB_DEPLOY_ENV).toBe('staging');
+  });
+
+  it('refuses production deploy label with localhost or known staging product fingerprints', () => {
+    expect(() =>
+      validateEnv({
+        ...runtime,
+        NODE_ENV: 'development',
+        MAWAHIB_DEPLOY_ENV: 'production',
+        SUPABASE_URL: 'http://localhost:54321',
+        DATABASE_URL:
+          'postgresql://u:p@db.example.supabase.co:5432/postgres',
+      }),
+    ).toThrow(/non-localhost SUPABASE_URL/);
+    expect(() =>
+      validateEnv({
+        ...runtime,
+        NODE_ENV: 'development',
+        MAWAHIB_DEPLOY_ENV: 'production',
+        SUPABASE_PROJECT_ID: 'mrtsjgrsponzqrzptymg',
+        SUPABASE_URL: 'https://mrtsjgrsponzqrzptymg.supabase.co',
+        DATABASE_URL:
+          'postgresql://u:p@db.mrtsjgrsponzqrzptymg.supabase.co:5432/postgres',
+      }),
+    ).toThrow(/known staging product/);
+    expect(() =>
+      validateEnv({
+        ...runtime,
+        NODE_ENV: 'development',
+        MAWAHIB_DEPLOY_ENV: 'production',
+        SUPABASE_PROJECT_ID: 'prodprojectref0001',
+        SUPABASE_URL: 'https://prodprojectref0001.supabase.co',
+        DATABASE_URL:
+          'postgresql://u:p@db.prodprojectref0001.supabase.co:5432/postgres',
+        STAFF_SUPABASE_URL: 'https://rjqazivpwvhztgfbqjkq.supabase.co',
+      }),
+    ).toThrow(/known staging staff/);
+  });
+
+  it('accepts a production deploy label with distinct product and staff projects', () => {
+    const env = validateEnv({
+      ...runtime,
+      NODE_ENV: 'development',
+      MAWAHIB_DEPLOY_ENV: 'production',
+      SUPABASE_PROJECT_ID: 'prodprojectref0001',
+      SUPABASE_URL: 'https://prodprojectref0001.supabase.co',
+      DATABASE_URL: 'postgresql://u:p@db.prodprojectref0001.supabase.co:5432/postgres',
+      STAFF_SUPABASE_URL: 'https://prodstaffref00001.supabase.co',
+    });
+    expect(env.MAWAHIB_DEPLOY_ENV).toBe('production');
+  });
+
+  it('rejects an unsupported deploy label and mismatched production product refs', () => {
+    expect(() =>
+      validateEnv({
+        ...runtime,
+        NODE_ENV: 'development',
+        MAWAHIB_DEPLOY_ENV: 'prodution',
+      }),
+    ).toThrow(/MAWAHIB_DEPLOY_ENV/);
+    expect(() =>
+      validateEnv({
+        ...runtime,
+        NODE_ENV: 'development',
+        MAWAHIB_DEPLOY_ENV: 'production',
+        SUPABASE_PROJECT_ID: 'prodprojectref0001',
+        SUPABASE_URL: 'https://otherprojectref0001.supabase.co',
+        DATABASE_URL:
+          'postgresql://u:p@db.prodprojectref0001.supabase.co:5432/postgres',
+      }),
+    ).toThrow(/SUPABASE_URL to match SUPABASE_PROJECT_ID/);
+    expect(() =>
+      validateEnv({
+        ...runtime,
+        NODE_ENV: 'development',
+        MAWAHIB_DEPLOY_ENV: 'production',
+        SUPABASE_PROJECT_ID: 'prodprojectref0001',
+        SUPABASE_URL: 'https://prodprojectref0001.supabase.co',
+        DATABASE_URL:
+          'postgresql://u:p@db.otherprojectref0001.supabase.co:5432/postgres',
+      }),
+    ).toThrow(/DATABASE_URL to belong to the same product project/);
+    expect(() =>
+      validateEnv({
+        ...runtime,
+        NODE_ENV: 'development',
+        MAWAHIB_DEPLOY_ENV: 'production',
+        SUPABASE_PROJECT_ID: 'prodprojectref0001',
+        SUPABASE_URL: 'https://prodprojectref0001.supabase.co',
+        DATABASE_URL:
+          'postgresql://u:p@db.prodprojectref0001.supabase.co:5432/postgres',
+        SUPABASE_JWT_JWKS_URL:
+          'https://otherprojectref0001.supabase.co/auth/v1/.well-known/jwks.json',
+      }),
+    ).toThrow(/SUPABASE_JWT_JWKS_URL host to match/);
+    expect(() =>
+      validateEnv({
+        ...runtime,
+        NODE_ENV: 'development',
+        MAWAHIB_DEPLOY_ENV: 'production',
+        SUPABASE_PROJECT_ID: 'prodprojectref0001',
+        SUPABASE_URL: 'https://prodprojectref0001.supabase.co',
+        DATABASE_URL:
+          'postgresql://postgres.prodprojectref0001:p@db.prodprojectref0001.supabase.co:5432/postgres?project=otherprojectref0001',
+        SUPABASE_JWT_JWKS_URL:
+          'https://prodprojectref0001.supabase.co/auth/v1/.well-known/jwks.json?project=otherprojectref0001',
+      }),
+    ).not.toThrow();
+  });
 });

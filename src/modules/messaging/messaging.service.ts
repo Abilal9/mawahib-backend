@@ -159,6 +159,27 @@ export class MessagingService {
     clientId: string,
     providerId: string,
   ): Promise<ConversationWithRelations> {
+    const conversation = await this.ensureWorkStartRecord(
+      engagementId,
+      clientId,
+      providerId,
+    );
+    await this.notifyWorkChatStarted(conversation, engagementId);
+    return (
+      (await this.messaging.findConversationById(conversation.id)) ??
+      conversation
+    );
+  }
+
+  /**
+   * Work conversation + "Work started" system line (E1/E2). Idempotent.
+   * Does not send participant notifications.
+   */
+  async ensureWorkStartRecord(
+    engagementId: string,
+    clientId: string,
+    providerId: string,
+  ): Promise<ConversationWithRelations> {
     const conversation = await this.createConversationOnce(
       {
         id: randomUUID(),
@@ -168,11 +189,53 @@ export class MessagingService {
       },
       () => this.messaging.findConversationByEngagementId(engagementId),
     );
-    await this.ensureWorkStartedAnnouncement(conversation, engagementId);
+    await this.ensureWorkStartedSystemLine(conversation, engagementId);
     return (
       (await this.messaging.findConversationById(conversation.id)) ??
       conversation
     );
+  }
+
+  /**
+   * Participant work_chat_started notices (E3/E4). Idempotent via lookup +
+   * dedupe_key.
+   */
+  async notifyWorkChatStarted(
+    conversation: ConversationWithRelations,
+    engagementId: string,
+  ): Promise<void> {
+    const fresh =
+      (await this.messaging.findConversationById(conversation.id)) ??
+      conversation;
+    const jobTitle = fresh.workEngagement?.title ?? null;
+    for (const participant of fresh.participants) {
+      const already = await this.notifications.hasWorkChatStarted(
+        participant.userId,
+        fresh.id,
+      );
+      if (already) continue;
+      const peer = fresh.participants.find(
+        (p) => p.userId !== participant.userId,
+      );
+      const peerName = peer?.user?.displayName?.trim() || 'the other party';
+      await this.notifications.createNotification({
+        recipientId: participant.userId,
+        actorId: peer?.userId ?? null,
+        type: NotificationType.message_received,
+        title: peerName,
+        body: 'A work chat has started',
+        payload: {
+          screen: 'conversation',
+          params: {
+            conversationId: fresh.id,
+            event: 'work_chat_started',
+            engagementId,
+            ...(jobTitle ? { jobTitle } : {}),
+          },
+        },
+        dedupeKey: `work_chat_started:${fresh.id}`,
+      });
+    }
   }
 
   /**
@@ -196,12 +259,11 @@ export class MessagingService {
   }
 
   /**
-   * Post "Work started" and the start notifications once.
-   * A retry after a partial create finishes the missing steps.
-   * A revision that already announced does not add another line or
-   * replace a later inbox preview.
+   * Post "Work started" once. A retry after a partial create finishes the
+   * missing line. A revision that already announced does not add another line
+   * or replace a later inbox preview.
    */
-  private async ensureWorkStartedAnnouncement(
+  private async ensureWorkStartedSystemLine(
     conversation: ConversationWithRelations,
     engagementId: string,
   ): Promise<void> {
@@ -240,38 +302,6 @@ export class MessagingService {
         );
         if (!announced) throw err;
       }
-    }
-
-    const fresh =
-      (await this.messaging.findConversationById(conversation.id)) ??
-      conversation;
-    const jobTitle = fresh.workEngagement?.title ?? null;
-    for (const participant of fresh.participants) {
-      const already = await this.notifications.hasWorkChatStarted(
-        participant.userId,
-        fresh.id,
-      );
-      if (already) continue;
-      const peer = fresh.participants.find(
-        (p) => p.userId !== participant.userId,
-      );
-      const peerName = peer?.user?.displayName?.trim() || 'the other party';
-      await this.notifications.createNotification({
-        recipientId: participant.userId,
-        actorId: peer?.userId ?? null,
-        type: NotificationType.message_received,
-        title: peerName,
-        body: 'A work chat has started',
-        payload: {
-          screen: 'conversation',
-          params: {
-            conversationId: fresh.id,
-            event: 'work_chat_started',
-            engagementId,
-            ...(jobTitle ? { jobTitle } : {}),
-          },
-        },
-      });
     }
   }
 

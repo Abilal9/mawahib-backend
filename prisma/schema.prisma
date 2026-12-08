@@ -816,6 +816,7 @@ model WorkEngagement {
   conversation    Conversation?
   payments        Payment[]
   invoices        Invoice[]
+  workStartJob    WorkStartJob?
   staffClosure    EngagementStaffClosure?
   staffUnpaidCancellation StaffUnpaidCancellation?
 
@@ -1150,6 +1151,7 @@ model Payment {
   payee      User           @relation("PaymentPayee", fields: [payeeUserId], references: [id], onDelete: Cascade)
   invoice    Invoice?
   invoiceGenerationJob InvoiceGenerationJob?
+  workStartJob         WorkStartJob?
 
   @@index([engagementId, status])
   @@index([payerUserId])
@@ -1173,6 +1175,27 @@ model InvoiceGenerationJob {
 
   @@index([status, nextAttemptAt])
   @@map("invoice_generation_jobs")
+}
+
+/// Durable work-chat + start notices after payment success. Nest-owned outbox.
+model WorkStartJob {
+  engagementId  String    @id @map("engagement_id") @db.Uuid
+  paymentId     String    @unique @map("payment_id") @db.Uuid
+  status        String    @default("pending")
+  outcome       String?
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime  @default(now()) @map("next_attempt_at")
+  claimToken    String?   @map("claim_token") @db.Uuid
+  claimedAt     DateTime? @map("claimed_at")
+  lastError     String?   @map("last_error") @db.VarChar(500)
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  engagement WorkEngagement @relation(fields: [engagementId], references: [id], onDelete: Cascade)
+  payment    Payment        @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@map("work_start_jobs")
 }
 
 /// Invoice/receipt metadata — document may be mock or future provider-hosted.
@@ -1372,12 +1395,15 @@ model Notification {
   body        String           @default("")
   /// Deep-link payload: { screen, params }
   payload     Json             @default("{}")
+  /// Optional per-recipient uniqueness for idempotent system notices.
+  dedupeKey   String?          @map("dedupe_key") @db.VarChar(200)
   readAt      DateTime?        @map("read_at")
   createdAt   DateTime         @default(now()) @map("created_at")
 
   recipient User  @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
   actor     User? @relation("NotificationActor", fields: [actorId], references: [id], onDelete: SetNull)
 
+  @@unique([recipientId, dedupeKey])
   @@index([recipientId, createdAt])
   @@index([recipientId, readAt])
   @@map("notifications")

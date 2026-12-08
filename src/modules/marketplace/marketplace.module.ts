@@ -16,6 +16,8 @@ import {
 import { MarketplaceService } from './marketplace.service';
 import { MARKETPLACE_REPOSITORY } from './repositories/marketplace.repository';
 import { PrismaMarketplaceRepository } from './repositories/prisma-marketplace.repository';
+import { WorkStartJobRunner } from './work-start-job.runner';
+import { WorkStartJobsService } from './work-start-jobs.service';
 
 @Module({
   imports: [
@@ -36,11 +38,13 @@ import { PrismaMarketplaceRepository } from './repositories/prisma-marketplace.r
   ],
   providers: [
     MarketplaceService,
+    WorkStartJobsService,
+    WorkStartJobRunner,
     {
       provide: MARKETPLACE_REPOSITORY,
       useClass: PrismaMarketplaceRepository,
     },
   ],
-  exports: [MarketplaceService],
+  exports: [MarketplaceService, WorkStartJobsService],
 })
 export class MarketplaceModule {}

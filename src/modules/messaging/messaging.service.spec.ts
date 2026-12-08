@@ -335,12 +335,14 @@ describe('MessagingService', () => {
         expect.objectContaining({
           recipientId: 'u1',
           body: 'A work chat has started',
+          dedupeKey: expect.stringMatching(/^work_chat_started:/),
         }),
       );
       expect(notifications.createNotification).toHaveBeenCalledWith(
         expect.objectContaining({
           recipientId: 'u2',
           body: 'A work chat has started',
+          dedupeKey: expect.stringMatching(/^work_chat_started:/),
         }),
       );
       const calls = notifications.createNotification.mock.calls as Array<

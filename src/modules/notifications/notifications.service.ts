@@ -29,6 +29,8 @@ export interface CreateNotificationParams {
   payload?: Prisma.InputJsonValue;
   /** Set for a connection-chat message. Work-chat notices stay deliverable. */
   social?: boolean;
+  /** Optional per-recipient uniqueness for idempotent system notices. */
+  dedupeKey?: string | null;
 }
 
 @Injectable()
@@ -62,6 +64,7 @@ export class NotificationsService {
       title: params.title,
       body: params.body ?? '',
       payload: params.payload,
+      dedupeKey: params.dedupeKey ?? null,
     });
     return NotificationResponseDto.fromEntity(created);
   }

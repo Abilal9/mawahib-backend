@@ -204,6 +204,9 @@ describe('payment processing recovery', () => {
     const job = await prisma.invoiceGenerationJob.findUnique({
       where: { paymentId },
     });
+    const workStart = await prisma.workStartJob.findUnique({
+      where: { engagementId: row.engagementId },
+    });
 
     const terminal =
       final.status === PaymentStatus.failed || final.status === PaymentStatus.succeeded;
@@ -211,16 +214,18 @@ describe('payment processing recovery', () => {
     if (final.status === PaymentStatus.succeeded) {
       expect(eng.status).toBe(WorkEngagementStatus.in_progress);
       expect(job?.status).toBe('pending');
+      expect(workStart?.status).toBe('pending');
       expect(succeeded.status).toBe('fulfilled');
     } else {
       expect(final.failureCode).toBe('processing_interrupted');
       expect(eng.status).toBe(WorkEngagementStatus.pending_payment);
       expect(job).toBeNull();
+      expect(workStart).toBeNull();
       expect(reclaimed.status === 'fulfilled' && reclaimed.value != null).toBe(true);
     }
   });
 
-  it('inserts an invoice job atomically with markSucceeded', async () => {
+  it('inserts invoice and work-start jobs atomically with markSucceeded', async () => {
     const row = await seed();
     const created = await payments.create({
       id: crypto.randomUUID(),
@@ -244,9 +249,15 @@ describe('payment processing recovery', () => {
     const job = await prisma.invoiceGenerationJob.findUniqueOrThrow({
       where: { paymentId: succeeded.id },
     });
+    const workStart = await prisma.workStartJob.findUniqueOrThrow({
+      where: { engagementId: row.engagementId },
+    });
     expect(succeeded.status).toBe(PaymentStatus.succeeded);
     expect(job.status).toBe('pending');
     expect(job.attempts).toBe(0);
+    expect(workStart.paymentId).toBe(succeeded.id);
+    expect(workStart.status).toBe('pending');
+    expect(workStart.attempts).toBe(0);
   });
 
   it('sweeper fails only stale mock processing rows', async () => {

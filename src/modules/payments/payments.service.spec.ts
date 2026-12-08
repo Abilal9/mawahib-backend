@@ -15,6 +15,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { InvoiceJobsService } from '../invoices/invoice-jobs.service';
 import { MarketplaceService } from '../marketplace/marketplace.service';
+import { WorkStartJobsService } from '../marketplace/work-start-jobs.service';
 import { CreatePaymentDto } from './dto/payment.dto';
 import { MockPaymentProvider } from './mock-payment.provider';
 import { PAYMENT_PROVIDER } from './payment-provider.interface';
@@ -44,6 +45,10 @@ describe('PaymentsService', () => {
     settleEngagementAfterSuccessfulPayment: jest.fn(),
   };
   const invoiceJobs = { kick: jest.fn(), ensureAndKick: jest.fn() };
+  const workStartJobs = {
+    runInline: jest.fn(),
+    rearmAndKick: jest.fn(),
+  };
 
   const ENGAGEMENT_ID = '11111111-1111-4111-8111-111111111111';
 
@@ -136,6 +141,8 @@ describe('PaymentsService', () => {
     marketplace.settleEngagementAfterSuccessfulPayment.mockResolvedValue({});
     invoiceJobs.kick.mockImplementation(() => undefined);
     invoiceJobs.ensureAndKick.mockResolvedValue(undefined);
+    workStartJobs.runInline.mockResolvedValue(undefined);
+    workStartJobs.rearmAndKick.mockImplementation(() => undefined);
     payments.reclaimStale.mockResolvedValue(null);
 
     const module: TestingModule = await Test.createTestingModule({
@@ -145,13 +152,14 @@ describe('PaymentsService', () => {
         { provide: PAYMENT_PROVIDER, useClass: MockPaymentProvider },
         { provide: MarketplaceService, useValue: marketplace },
         { provide: InvoiceJobsService, useValue: invoiceJobs },
+        { provide: WorkStartJobsService, useValue: workStartJobs },
       ],
     }).compile();
     service = module.get(PaymentsService);
   });
 
   describe('success', () => {
-    it('charges the engagement chargeableTotal, settles the engagement and issues an invoice', async () => {
+    it('charges the engagement chargeableTotal, runs work-start inline and issues an invoice', async () => {
       const result = await service.createPayment('biz-1', dto());
 
       expect(result.status).toBe(PaymentStatus.succeeded);
@@ -174,9 +182,10 @@ describe('PaymentsService', () => {
           engagementId: ENGAGEMENT_ID,
         }),
       );
+      expect(workStartJobs.runInline).toHaveBeenCalledWith(ENGAGEMENT_ID);
       expect(
         marketplace.settleEngagementAfterSuccessfulPayment,
-      ).toHaveBeenCalledWith(ENGAGEMENT_ID, 'biz-1');
+      ).not.toHaveBeenCalled();
 
       expect(invoiceJobs.kick).toHaveBeenCalledWith('pay-1');
     });
@@ -338,10 +347,11 @@ describe('PaymentsService', () => {
       expect(
         marketplace.settleEngagementAfterSuccessfulPayment,
       ).toHaveBeenCalledWith(ENGAGEMENT_ID, 'biz-1');
+      expect(workStartJobs.rearmAndKick).not.toHaveBeenCalled();
       expect(invoiceJobs.ensureAndKick).toHaveBeenCalledWith('pay-1');
     });
 
-    it('does not re-settle a succeeded payment that already started work', async () => {
+    it('re-arms work-start for a succeeded payment that already started work', async () => {
       payments.findByIdempotencyKey.mockResolvedValue(
         payment({
           status: PaymentStatus.succeeded,
@@ -363,6 +373,7 @@ describe('PaymentsService', () => {
       expect(
         marketplace.settleEngagementAfterSuccessfulPayment,
       ).not.toHaveBeenCalled();
+      expect(workStartJobs.rearmAndKick).toHaveBeenCalledWith(ENGAGEMENT_ID);
       expect(invoiceJobs.ensureAndKick).not.toHaveBeenCalled();
       expect(invoiceJobs.kick).not.toHaveBeenCalled();
     });

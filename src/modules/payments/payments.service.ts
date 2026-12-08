@@ -11,6 +11,7 @@ import { PaymentStatus, WorkEngagementStatus } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { InvoiceJobsService } from '../invoices/invoice-jobs.service';
 import { MarketplaceService } from '../marketplace/marketplace.service';
+import { WorkStartJobsService } from '../marketplace/work-start-jobs.service';
 import { CreatePaymentDto } from './dto/payment.dto';
 import { PaymentResponseDto } from './dto/payment-response.dto';
 import {
@@ -57,6 +58,7 @@ export class PaymentsService {
     private readonly provider: PaymentProvider,
     private readonly marketplace: MarketplaceService,
     private readonly invoiceJobs: InvoiceJobsService,
+    private readonly workStartJobs: WorkStartJobsService,
   ) {}
 
   /**
@@ -64,8 +66,8 @@ export class PaymentsService {
    * (package + add-ons); the client cannot influence amount or currency.
    *
    * - Same `idempotencyKey` → the original payment is returned, never re-run.
-   * - Success → engagement pending_payment → in_progress, then an invoice job
-   *   is kicked (its failure never rolls back the payment).
+   * - Success → engagement pending_payment → in_progress, then work-start and
+   *   invoice jobs are driven (their failure never rolls back the payment).
    * - Decline → payment `failed`; the engagement stays pending_payment so the
    *   client can retry with a fresh key.
    */
@@ -226,7 +228,7 @@ export class PaymentsService {
       throw err;
     }
 
-    await this.settleEngagement(succeeded);
+    await this.workStartJobs.runInline(succeeded.engagementId);
     try {
       this.invoiceJobs.kick(succeeded.id);
     } catch (err: unknown) {
@@ -240,9 +242,9 @@ export class PaymentsService {
   }
 
   /**
-   * Replays an earlier request. A succeeded payment also re-attempts the
-   * engagement settlement / invoice if a previous run stopped half-way, so a
-   * client retry with the same key heals the state.
+   * Replays an earlier request. A succeeded payment re-arms parked work-start
+   * work and heals invoice generation when needed. Pre-Batch-A rows that are
+   * still pending_payment keep the legacy settle path.
    */
   private async replay(
     userId: string,
@@ -274,6 +276,8 @@ export class PaymentsService {
       );
       if (engagement.status === WorkEngagementStatus.pending_payment) {
         await this.settleEngagement(existing);
+      } else {
+        this.workStartJobs.rearmAndKick(existing.engagementId);
       }
       if (current.invoice?.status !== 'generated') {
         void this.invoiceJobs.ensureAndKick(current.id).catch((err: unknown) => {

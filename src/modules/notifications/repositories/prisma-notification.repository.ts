@@ -16,19 +16,40 @@ const actorInclude = {
 export class PrismaNotificationRepository implements NotificationRepository {
   constructor(private readonly prisma: PrismaService) {}
 
-  create(input: CreateNotificationInput): Promise<NotificationWithActor> {
-    return this.prisma.notification.create({
-      data: {
-        id: input.id,
-        recipientId: input.recipientId,
-        actorId: input.actorId ?? null,
-        type: input.type,
-        title: input.title,
-        body: input.body ?? '',
-        payload: input.payload ?? {},
-      },
-      include: actorInclude,
-    });
+  async create(input: CreateNotificationInput): Promise<NotificationWithActor> {
+    try {
+      return await this.prisma.notification.create({
+        data: {
+          id: input.id,
+          recipientId: input.recipientId,
+          actorId: input.actorId ?? null,
+          type: input.type,
+          title: input.title,
+          body: input.body ?? '',
+          payload: input.payload ?? {},
+          dedupeKey: input.dedupeKey ?? null,
+        },
+        include: actorInclude,
+      });
+    } catch (err: unknown) {
+      if (
+        input.dedupeKey &&
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        (err as { code: string }).code === 'P2002'
+      ) {
+        const existing = await this.prisma.notification.findFirst({
+          where: {
+            recipientId: input.recipientId,
+            dedupeKey: input.dedupeKey,
+          },
+          include: actorInclude,
+        });
+        if (existing) return existing;
+      }
+      throw err;
+    }
   }
 
   listForUser(

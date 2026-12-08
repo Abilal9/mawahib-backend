@@ -18,6 +18,7 @@ export interface CreateNotificationInput {
   title: string;
   body?: string;
   payload?: Prisma.InputJsonValue;
+  dedupeKey?: string | null;
 }
 
 import { NotificationCursor } from '../notification-page';

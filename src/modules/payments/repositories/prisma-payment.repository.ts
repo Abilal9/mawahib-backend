@@ -195,6 +195,10 @@ export class PrismaPaymentRepository implements PaymentRepository {
           data: [{ paymentId: input.id }],
           skipDuplicates: true,
         });
+        await tx.workStartJob.createMany({
+          data: [{ engagementId: input.engagementId, paymentId: input.id }],
+          skipDuplicates: true,
+        });
         return tx.payment.findUniqueOrThrow({ where: { id: input.id }, include });
       });
       if (!settled) {

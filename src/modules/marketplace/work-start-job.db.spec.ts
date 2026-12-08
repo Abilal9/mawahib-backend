@@ -11,12 +11,88 @@ import {
 } from '@prisma/client';
 import { MessagingService } from '../messaging/messaging.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import type {
+  CreateNotificationInput,
+  NotificationRepository,
+} from '../notifications/repositories/notification.repository';
 import type { UserRepository } from '../users/repositories/user.repository';
 import { PrismaPaymentRepository } from '../payments/repositories/prisma-payment.repository';
 import { MAX_WORK_START_JOB_ATTEMPTS } from './work-start-job.constants';
 import { WorkStartJobsService } from './work-start-jobs.service';
 
 const databaseUrl = process.env.PAYMENT_RECOVERY_DATABASE_URL;
+
+function notificationRepo(prisma: PrismaClient): NotificationRepository {
+  return {
+    create: (input: CreateNotificationInput) =>
+      prisma.notification
+        .create({
+          data: {
+            id: input.id,
+            recipientId: input.recipientId,
+            actorId: input.actorId ?? null,
+            type: input.type,
+            title: input.title,
+            body: input.body ?? '',
+            payload: input.payload ?? {},
+            dedupeKey: input.dedupeKey ?? null,
+          },
+          include: { actor: { include: { profile: true } } },
+        })
+        .catch(async (err: unknown) => {
+          if (
+            input.dedupeKey &&
+            typeof err === 'object' &&
+            err !== null &&
+            'code' in err &&
+            (err as { code: string }).code === 'P2002'
+          ) {
+            const existing = await prisma.notification.findFirst({
+              where: {
+                recipientId: input.recipientId,
+                dedupeKey: input.dedupeKey,
+              },
+              include: { actor: { include: { profile: true } } },
+            });
+            if (existing) return existing;
+          }
+          throw err;
+        }),
+    listForUser: async () => [],
+    findOwnedById: async () => null,
+    markRead: async () => {
+      throw new Error('unused');
+    },
+    markAllRead: async () => 0,
+    unreadCount: async () => 0,
+    hasWorkChatStarted: async (
+      recipientId: string,
+      conversationId: string,
+    ) => {
+      const existing = await prisma.notification.findFirst({
+        where: {
+          recipientId,
+          AND: [
+            {
+              payload: {
+                path: ['params', 'event'],
+                equals: 'work_chat_started',
+              },
+            },
+            {
+              payload: {
+                path: ['params', 'conversationId'],
+                equals: conversationId,
+              },
+            },
+          ],
+        },
+        select: { id: true },
+      });
+      return existing != null;
+    },
+  };
+}
 
 describe('work start jobs', () => {
   if (!databaseUrl) {
@@ -33,72 +109,7 @@ describe('work start jobs', () => {
 
   function buildJobs(messaging: MessagingService): WorkStartJobsService {
     const notifications = new NotificationsService(
-      {
-        create: (input) =>
-          prisma.notification
-            .create({
-              data: {
-                id: input.id,
-                recipientId: input.recipientId,
-                actorId: input.actorId ?? null,
-                type: input.type,
-                title: input.title,
-                body: input.body ?? '',
-                payload: input.payload ?? {},
-                dedupeKey: input.dedupeKey ?? null,
-              },
-              include: { actor: { include: { profile: true } } },
-            })
-            .catch(async (err: unknown) => {
-              if (
-                input.dedupeKey &&
-                typeof err === 'object' &&
-                err !== null &&
-                'code' in err &&
-                (err as { code: string }).code === 'P2002'
-              ) {
-                const existing = await prisma.notification.findFirst({
-                  where: {
-                    recipientId: input.recipientId,
-                    dedupeKey: input.dedupeKey,
-                  },
-                  include: { actor: { include: { profile: true } } },
-                });
-                if (existing) return existing;
-              }
-              throw err;
-            }),
-        listForUser: async () => [],
-        findOwnedById: async () => null,
-        markRead: async () => {
-          throw new Error('unused');
-        },
-        markAllRead: async () => 0,
-        unreadCount: async () => 0,
-        hasWorkChatStarted: async (recipientId, conversationId) => {
-          const existing = await prisma.notification.findFirst({
-            where: {
-              recipientId,
-              AND: [
-                {
-                  payload: {
-                    path: ['params', 'event'],
-                    equals: 'work_chat_started',
-                  },
-                },
-                {
-                  payload: {
-                    path: ['params', 'conversationId'],
-                    equals: conversationId,
-                  },
-                },
-              ],
-            },
-            select: { id: true },
-          });
-          return existing != null;
-        },
-      } as never,
+      notificationRepo(prisma),
       undefined,
     );
     const users = {
@@ -115,72 +126,7 @@ describe('work start jobs', () => {
 
   function buildMessaging(): MessagingService {
     const notifications = new NotificationsService(
-      {
-        create: (input) =>
-          prisma.notification
-            .create({
-              data: {
-                id: input.id,
-                recipientId: input.recipientId,
-                actorId: input.actorId ?? null,
-                type: input.type,
-                title: input.title,
-                body: input.body ?? '',
-                payload: input.payload ?? {},
-                dedupeKey: input.dedupeKey ?? null,
-              },
-              include: { actor: { include: { profile: true } } },
-            })
-            .catch(async (err: unknown) => {
-              if (
-                input.dedupeKey &&
-                typeof err === 'object' &&
-                err !== null &&
-                'code' in err &&
-                (err as { code: string }).code === 'P2002'
-              ) {
-                const existing = await prisma.notification.findFirst({
-                  where: {
-                    recipientId: input.recipientId,
-                    dedupeKey: input.dedupeKey,
-                  },
-                  include: { actor: { include: { profile: true } } },
-                });
-                if (existing) return existing;
-              }
-              throw err;
-            }),
-        listForUser: async () => [],
-        findOwnedById: async () => null,
-        markRead: async () => {
-          throw new Error('unused');
-        },
-        markAllRead: async () => 0,
-        unreadCount: async () => 0,
-        hasWorkChatStarted: async (recipientId, conversationId) => {
-          const existing = await prisma.notification.findFirst({
-            where: {
-              recipientId,
-              AND: [
-                {
-                  payload: {
-                    path: ['params', 'event'],
-                    equals: 'work_chat_started',
-                  },
-                },
-                {
-                  payload: {
-                    path: ['params', 'conversationId'],
-                    equals: conversationId,
-                  },
-                },
-              ],
-            },
-            select: { id: true },
-          });
-          return existing != null;
-        },
-      } as never,
+      notificationRepo(prisma),
       undefined,
     );
 

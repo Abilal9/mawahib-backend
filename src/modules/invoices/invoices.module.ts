@@ -6,6 +6,8 @@ import {
   EngagementInvoicesController,
   InvoicesController,
 } from './invoices.controller';
+import { InvoiceJobRunner } from './invoice-job.runner';
+import { InvoiceJobsService } from './invoice-jobs.service';
 import { InvoicesService } from './invoices.service';
 import { createInvoicingProvider } from './create-invoicing-provider';
 import { INVOICING_PROVIDER } from './invoicing-provider.interface';
@@ -17,6 +19,8 @@ import { PrismaInvoiceRepository } from './repositories/prisma-invoice.repositor
   controllers: [InvoicesController, EngagementInvoicesController],
   providers: [
     InvoicesService,
+    InvoiceJobsService,
+    InvoiceJobRunner,
     {
       provide: INVOICE_REPOSITORY,
       useClass: PrismaInvoiceRepository,
@@ -30,6 +34,6 @@ import { PrismaInvoiceRepository } from './repositories/prisma-invoice.repositor
       inject: [ConfigService],
     },
   ],
-  exports: [InvoicesService],
+  exports: [InvoicesService, InvoiceJobsService],
 })
 export class InvoicesModule {}

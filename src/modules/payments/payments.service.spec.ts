@@ -13,7 +13,7 @@ import {
 } from '@prisma/client';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { InvoicesService } from '../invoices/invoices.service';
+import { InvoiceJobsService } from '../invoices/invoice-jobs.service';
 import { MarketplaceService } from '../marketplace/marketplace.service';
 import { CreatePaymentDto } from './dto/payment.dto';
 import { MockPaymentProvider } from './mock-payment.provider';
@@ -36,12 +36,14 @@ describe('PaymentsService', () => {
     markProcessing: jest.fn(),
     markSucceeded: jest.fn(),
     markFailed: jest.fn(),
+    reclaimStale: jest.fn(),
+    sweepStale: jest.fn(),
   };
   const marketplace = {
     getEngagement: jest.fn(),
     settleEngagementAfterSuccessfulPayment: jest.fn(),
   };
-  const invoices = { generateForPayment: jest.fn() };
+  const invoiceJobs = { kick: jest.fn(), ensureAndKick: jest.fn() };
 
   const ENGAGEMENT_ID = '11111111-1111-4111-8111-111111111111';
 
@@ -132,7 +134,9 @@ describe('PaymentsService', () => {
     );
     marketplace.getEngagement.mockResolvedValue(engagement);
     marketplace.settleEngagementAfterSuccessfulPayment.mockResolvedValue({});
-    invoices.generateForPayment.mockResolvedValue({});
+    invoiceJobs.kick.mockImplementation(() => undefined);
+    invoiceJobs.ensureAndKick.mockResolvedValue(undefined);
+    payments.reclaimStale.mockResolvedValue(null);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -140,7 +144,7 @@ describe('PaymentsService', () => {
         { provide: PAYMENT_REPOSITORY, useValue: payments },
         { provide: PAYMENT_PROVIDER, useClass: MockPaymentProvider },
         { provide: MarketplaceService, useValue: marketplace },
-        { provide: InvoicesService, useValue: invoices },
+        { provide: InvoiceJobsService, useValue: invoiceJobs },
       ],
     }).compile();
     service = module.get(PaymentsService);
@@ -174,8 +178,7 @@ describe('PaymentsService', () => {
         marketplace.settleEngagementAfterSuccessfulPayment,
       ).toHaveBeenCalledWith(ENGAGEMENT_ID, 'biz-1');
 
-      await flush();
-      expect(invoices.generateForPayment).toHaveBeenCalledWith('pay-1');
+      expect(invoiceJobs.kick).toHaveBeenCalledWith('pay-1');
     });
 
     it('ignores any client-supplied amount or currency', async () => {
@@ -204,27 +207,15 @@ describe('PaymentsService', () => {
       expect(result.status).toBe(PaymentStatus.succeeded);
     });
 
-    it('still succeeds when invoice generation fails', async () => {
-      invoices.generateForPayment.mockRejectedValue(new Error('storage down'));
-
-      const result = await service.createPayment('biz-1', dto());
-      await flush();
-
-      expect(result.status).toBe(PaymentStatus.succeeded);
-      expect(invoices.generateForPayment).toHaveBeenCalled();
-      // The payment is never rolled back because of the invoice.
-      expect(payments.markFailed).not.toHaveBeenCalled();
-    });
-
-    it('still succeeds when invoice generation throws synchronously', async () => {
-      invoices.generateForPayment.mockImplementation(() => {
+    it('still succeeds when the invoice job kick throws synchronously', async () => {
+      invoiceJobs.kick.mockImplementation(() => {
         throw new Error('boom');
       });
 
-      const result = await service.createPayment('biz-1', dto());
-      await flush();
-
-      expect(result.status).toBe(PaymentStatus.succeeded);
+      await expect(service.createPayment('biz-1', dto())).resolves.toEqual(
+        expect.objectContaining({ status: PaymentStatus.succeeded }),
+      );
+      expect(payments.markFailed).not.toHaveBeenCalled();
     });
   });
 
@@ -252,7 +243,7 @@ describe('PaymentsService', () => {
         expect(
           marketplace.settleEngagementAfterSuccessfulPayment,
         ).not.toHaveBeenCalled();
-        expect(invoices.generateForPayment).not.toHaveBeenCalled();
+        expect(invoiceJobs.kick).not.toHaveBeenCalled();
       },
     );
 
@@ -279,6 +270,9 @@ describe('PaymentsService', () => {
           'This engagement already has a successful payment',
         ),
       );
+      payments.findById.mockResolvedValue(
+        payment({ status: PaymentStatus.processing }),
+      );
 
       await expect(
         service.createPayment('biz-1', dto()),
@@ -288,6 +282,28 @@ describe('PaymentsService', () => {
         'pay-1',
         expect.objectContaining({ failureCode: 'duplicate_settlement' }),
       );
+      expect(
+        marketplace.settleEngagementAfterSuccessfulPayment,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('returns a reclaimed interrupted payment instead of a late-owner 409', async () => {
+      payments.markSucceeded.mockRejectedValue(
+        new ConflictException('This job is no longer awaiting payment'),
+      );
+      payments.findById.mockResolvedValue(
+        payment({
+          status: PaymentStatus.failed,
+          failureCode: 'processing_interrupted',
+          failureMessage: 'interrupted',
+          failedAt: new Date(),
+        }),
+      );
+
+      const result = await service.createPayment('biz-1', dto());
+      expect(result.status).toBe(PaymentStatus.failed);
+      expect(result.failureCode).toBe('processing_interrupted');
+      expect(payments.markFailed).not.toHaveBeenCalled();
       expect(
         marketplace.settleEngagementAfterSuccessfulPayment,
       ).not.toHaveBeenCalled();
@@ -322,7 +338,7 @@ describe('PaymentsService', () => {
       expect(
         marketplace.settleEngagementAfterSuccessfulPayment,
       ).toHaveBeenCalledWith(ENGAGEMENT_ID, 'biz-1');
-      expect(invoices.generateForPayment).toHaveBeenCalledWith('pay-1');
+      expect(invoiceJobs.ensureAndKick).toHaveBeenCalledWith('pay-1');
     });
 
     it('does not re-settle a succeeded payment that already started work', async () => {
@@ -347,7 +363,8 @@ describe('PaymentsService', () => {
       expect(
         marketplace.settleEngagementAfterSuccessfulPayment,
       ).not.toHaveBeenCalled();
-      expect(invoices.generateForPayment).not.toHaveBeenCalled();
+      expect(invoiceJobs.ensureAndKick).not.toHaveBeenCalled();
+      expect(invoiceJobs.kick).not.toHaveBeenCalled();
     });
 
     it('rejects a key reused by another user or for another engagement', async () => {
@@ -375,6 +392,37 @@ describe('PaymentsService', () => {
       expect(result.status).toBe(PaymentStatus.processing);
       expect(payments.markProcessing).not.toHaveBeenCalled();
       expect(payments.create).toHaveBeenCalledTimes(1);
+    });
+
+    it('reclaims a stale processing payment on same-key replay', async () => {
+      jest.useFakeTimers();
+      payments.findByIdempotencyKey.mockResolvedValue(
+        payment({
+          status: PaymentStatus.processing,
+          processingStartedAt: new Date(0),
+        }),
+      );
+      payments.findById.mockResolvedValue(
+        payment({ status: PaymentStatus.processing, processingStartedAt: new Date(0) }),
+      );
+      payments.reclaimStale.mockResolvedValue(
+        payment({
+          status: PaymentStatus.failed,
+          failureCode: 'processing_interrupted',
+          failureMessage: 'interrupted',
+          failedAt: new Date(),
+        }),
+      );
+
+      const pending = service.createPayment('biz-1', dto());
+      await jest.advanceTimersByTimeAsync(8 * 250);
+      const result = await pending;
+
+      expect(result.status).toBe(PaymentStatus.failed);
+      expect(result.failureCode).toBe('processing_interrupted');
+      expect(payments.reclaimStale).toHaveBeenCalled();
+      expect(payments.markProcessing).not.toHaveBeenCalled();
+      jest.useRealTimers();
     });
 
     it('returns the settled payment when a same-key race finishes during replay', async () => {

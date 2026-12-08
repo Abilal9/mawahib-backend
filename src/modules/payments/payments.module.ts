@@ -5,6 +5,7 @@ import { InvoicesModule } from '../invoices/invoices.module';
 import { MarketplaceModule } from '../marketplace/marketplace.module';
 import { createPaymentProvider } from './create-payment-provider';
 import { PAYMENT_PROVIDER } from './payment-provider.interface';
+import { PaymentProcessingSweeper } from './payment-processing.sweeper';
 import {
   EngagementPaymentsController,
   PaymentsController,
@@ -18,6 +19,7 @@ import { PrismaPaymentRepository } from './repositories/prisma-payment.repositor
   controllers: [PaymentsController, EngagementPaymentsController],
   providers: [
     PaymentsService,
+    PaymentProcessingSweeper,
     {
       provide: PAYMENT_REPOSITORY,
       useClass: PrismaPaymentRepository,

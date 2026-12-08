@@ -9,7 +9,7 @@ import {
 } from '@nestjs/common';
 import { PaymentStatus, WorkEngagementStatus } from '@prisma/client';
 import { randomUUID } from 'crypto';
-import { InvoicesService } from '../invoices/invoices.service';
+import { InvoiceJobsService } from '../invoices/invoice-jobs.service';
 import { MarketplaceService } from '../marketplace/marketplace.service';
 import { CreatePaymentDto } from './dto/payment.dto';
 import { PaymentResponseDto } from './dto/payment-response.dto';
@@ -18,10 +18,16 @@ import {
   type PaymentProvider,
 } from './payment-provider.interface';
 import {
+  PAYMENT_PROCESSING_STALE_MS,
+  PROCESSING_INTERRUPTED_CODE,
+} from './payment-recovery.constants';
+import {
   PAYMENT_REPOSITORY,
   type PaymentRepository,
   type PaymentWithInvoice,
 } from './repositories/payment.repository';
+
+export { PAYMENT_PROCESSING_STALE_MS };
 
 /** How long a same-key replay waits for the owner of the attempt to finish. */
 const IN_FLIGHT_POLLS = 8;
@@ -50,7 +56,7 @@ export class PaymentsService {
     @Inject(PAYMENT_PROVIDER)
     private readonly provider: PaymentProvider,
     private readonly marketplace: MarketplaceService,
-    private readonly invoices: InvoicesService,
+    private readonly invoiceJobs: InvoiceJobsService,
   ) {}
 
   /**
@@ -58,8 +64,8 @@ export class PaymentsService {
    * (package + add-ons); the client cannot influence amount or currency.
    *
    * - Same `idempotencyKey` → the original payment is returned, never re-run.
-   * - Success → engagement pending_payment → in_progress, then an invoice is
-   *   generated fire-and-forget (its failure never rolls back the payment).
+   * - Success → engagement pending_payment → in_progress, then an invoice job
+   *   is kicked (its failure never rolls back the payment).
    * - Decline → payment `failed`; the engagement stays pending_payment so the
    *   client can retry with a fresh key.
    */
@@ -203,6 +209,13 @@ export class PaymentsService {
       });
     } catch (err: unknown) {
       if (err instanceof ConflictException) {
+        const current = await this.payments.findById(payment.id);
+        if (
+          current?.status === PaymentStatus.failed &&
+          current.failureCode === PROCESSING_INTERRUPTED_CODE
+        ) {
+          return PaymentResponseDto.fromEntity(current);
+        }
         // Another payment settled this engagement first; this attempt loses.
         await this.payments.markFailed(payment.id, {
           providerReference: outcome.providerReference,
@@ -214,7 +227,15 @@ export class PaymentsService {
     }
 
     await this.settleEngagement(succeeded);
-    this.triggerInvoice(succeeded.id);
+    try {
+      this.invoiceJobs.kick(succeeded.id);
+    } catch (err: unknown) {
+      this.logger.error(
+        `Invoice kick for payment ${succeeded.id} failed: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
     return PaymentResponseDto.fromEntity(succeeded);
   }
 
@@ -236,7 +257,16 @@ export class PaymentsService {
         'This idempotency key was already used for a different payment',
       );
     }
-    const current = await this.awaitInFlight(existing);
+    let current = await this.awaitInFlight(existing);
+    if (current.status === PaymentStatus.processing) {
+      const staleBefore = new Date(Date.now() - PAYMENT_PROCESSING_STALE_MS);
+      const reclaimed = await this.payments.reclaimStale(current.id, staleBefore);
+      if (reclaimed) current = reclaimed;
+      else {
+        const refreshed = await this.payments.findById(current.id);
+        if (refreshed) current = refreshed;
+      }
+    }
     if (current.status === PaymentStatus.succeeded) {
       const engagement = await this.marketplace.getEngagement(
         userId,
@@ -246,7 +276,13 @@ export class PaymentsService {
         await this.settleEngagement(existing);
       }
       if (current.invoice?.status !== 'generated') {
-        this.triggerInvoice(current.id);
+        void this.invoiceJobs.ensureAndKick(current.id).catch((err: unknown) => {
+          this.logger.error(
+            `Invoice ensure for payment ${current.id} failed: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        });
       }
     }
     // pending / processing here is intentional: this caller did not start the
@@ -299,18 +335,5 @@ export class PaymentsService {
       );
       throw err;
     }
-  }
-
-  /** Fire-and-forget: an invoice problem must never undo or fail a payment. */
-  private triggerInvoice(paymentId: string): void {
-    void Promise.resolve()
-      .then(() => this.invoices.generateForPayment(paymentId))
-      .catch((err: unknown) => {
-        this.logger.error(
-          `Invoice for payment ${paymentId} failed: ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        );
-      });
   }
 }

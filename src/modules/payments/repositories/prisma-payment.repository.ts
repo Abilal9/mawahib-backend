@@ -1,6 +1,6 @@
 import { ConflictException, Injectable } from '@nestjs/common';
 import { PAYMENT_DELETION_MESSAGE, refuseNewObligation } from '../../account-deletion/deletion-obligation';
-import { PaymentStatus, Prisma, WorkEngagementStatus } from '@prisma/client';
+import { PaymentProviderKind, PaymentStatus, Prisma, WorkEngagementStatus } from '@prisma/client';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import {
   deadlineFromAgreedTerms,
@@ -8,6 +8,7 @@ import {
   scheduleFromDuration,
 } from '../../marketplace/engagement-schedule';
 import { businessTodayIso } from '../../marketplace/work-request-terms';
+import { PAYMENT_PROCESSING_STALE_MS } from '../payment-recovery.constants';
 import type {
   CreatePaymentInput,
   PaymentRepository,
@@ -17,6 +18,10 @@ import type {
 const include = {
   invoice: { select: { id: true, invoiceNumber: true, status: true } },
 } as const;
+
+const INTERRUPTED_CODE = 'processing_interrupted';
+const INTERRUPTED_MESSAGE =
+  'The payment was interrupted and no charge was made. Please try again.';
 
 @Injectable()
 export class PrismaPaymentRepository implements PaymentRepository {
@@ -29,6 +34,9 @@ export class PrismaPaymentRepository implements PaymentRepository {
         throw new ConflictException('Payment is not accepted for this job');
       }
       await refuseNewObligation(tx, [input.payerUserId], PAYMENT_DELETION_MESSAGE);
+      await lockPayments(tx, input.engagementId);
+      const staleBefore = new Date(Date.now() - PAYMENT_PROCESSING_STALE_MS);
+      await reclaimStaleForEngagement(tx, input.engagementId, staleBefore);
       const attempts = await lockPayments(tx, input.engagementId);
       if (attempts.some((row) => row.status === PaymentStatus.processing || row.status === PaymentStatus.succeeded)) {
         throw new ConflictException('This job has already been paid or a payment is in progress');
@@ -49,9 +57,13 @@ export class PrismaPaymentRepository implements PaymentRepository {
         },
         include,
       });
+      const startedAt = new Date();
       const claimed = await tx.payment.updateMany({
         where: { id: created.id, status: PaymentStatus.pending },
-        data: { status: PaymentStatus.processing },
+        data: {
+          status: PaymentStatus.processing,
+          processingStartedAt: startedAt,
+        },
       });
       if (claimed.count !== 1) {
         throw new ConflictException('Payment could not be started');
@@ -179,6 +191,10 @@ export class PrismaPaymentRepository implements PaymentRepository {
           },
         });
         await insertDurationSchedule(tx, input.engagementId, startedAt);
+        await tx.invoiceGenerationJob.createMany({
+          data: [{ paymentId: input.id }],
+          skipDuplicates: true,
+        });
         return tx.payment.findUniqueOrThrow({ where: { id: input.id }, include });
       });
       if (!settled) {
@@ -220,6 +236,80 @@ export class PrismaPaymentRepository implements PaymentRepository {
     if (!current) throw new ConflictException('Payment not found');
     return current;
   }
+
+  async reclaimStale(
+    id: string,
+    staleBefore: Date,
+  ): Promise<PaymentWithInvoice | null> {
+    const updated = await this.prisma.payment.updateMany({
+      where: {
+        id,
+        status: PaymentStatus.processing,
+        provider: PaymentProviderKind.mock,
+        processingStartedAt: { not: null, lt: staleBefore },
+      },
+      data: {
+        status: PaymentStatus.failed,
+        failedAt: new Date(),
+        failureCode: INTERRUPTED_CODE,
+        failureMessage: INTERRUPTED_MESSAGE,
+      },
+    });
+    if (updated.count !== 1) return null;
+    return this.prisma.payment.findUnique({ where: { id }, include });
+  }
+
+  async sweepStale(staleBefore: Date, limit: number): Promise<number> {
+    const safeLimit = Math.max(1, Math.min(limit, 50));
+    const rows = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      WITH candidates AS (
+        SELECT id
+        FROM payments
+        WHERE status = 'processing'::"PaymentStatus"
+          AND provider = 'mock'::"PaymentProviderKind"
+          AND processing_started_at IS NOT NULL
+          AND processing_started_at < ${staleBefore}
+        ORDER BY processing_started_at ASC
+        FOR UPDATE SKIP LOCKED
+        LIMIT ${safeLimit}
+      )
+      UPDATE payments AS p
+      SET status = 'failed'::"PaymentStatus",
+          failed_at = NOW(),
+          failure_code = ${INTERRUPTED_CODE},
+          failure_message = ${INTERRUPTED_MESSAGE},
+          updated_at = NOW()
+      FROM candidates
+      WHERE p.id = candidates.id
+        AND p.status = 'processing'::"PaymentStatus"
+        AND p.provider = 'mock'::"PaymentProviderKind"
+        AND p.processing_started_at IS NOT NULL
+        AND p.processing_started_at < ${staleBefore}
+      RETURNING p.id::text AS id
+    `;
+    return rows.length;
+  }
+}
+
+async function reclaimStaleForEngagement(
+  tx: Prisma.TransactionClient,
+  engagementId: string,
+  staleBefore: Date,
+): Promise<void> {
+  await tx.payment.updateMany({
+    where: {
+      engagementId,
+      status: PaymentStatus.processing,
+      provider: PaymentProviderKind.mock,
+      processingStartedAt: { not: null, lt: staleBefore },
+    },
+    data: {
+      status: PaymentStatus.failed,
+      failedAt: new Date(),
+      failureCode: INTERRUPTED_CODE,
+      failureMessage: INTERRUPTED_MESSAGE,
+    },
+  });
 }
 
 async function lockEngagement(

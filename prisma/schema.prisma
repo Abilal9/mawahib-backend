@@ -1138,6 +1138,8 @@ model Payment {
   mockMethodToken   String?             @map("mock_method_token")
   failureCode       String?             @map("failure_code")
   failureMessage    String?             @map("failure_message")
+  /// Set when the attempt enters processing. Null on pre-deploy rows.
+  processingStartedAt DateTime?         @map("processing_started_at")
   succeededAt       DateTime?           @map("succeeded_at")
   failedAt          DateTime?           @map("failed_at")
   createdAt         DateTime            @default(now()) @map("created_at")
@@ -1147,11 +1149,30 @@ model Payment {
   payer      User           @relation("PaymentPayer", fields: [payerUserId], references: [id], onDelete: Cascade)
   payee      User           @relation("PaymentPayee", fields: [payeeUserId], references: [id], onDelete: Cascade)
   invoice    Invoice?
+  invoiceGenerationJob InvoiceGenerationJob?
 
   @@index([engagementId, status])
   @@index([payerUserId])
   @@index([payeeUserId])
   @@map("payments")
+}
+
+/// Durable invoice work after a succeeded payment. Nest-owned outbox.
+model InvoiceGenerationJob {
+  paymentId     String    @id @map("payment_id") @db.Uuid
+  status        String    @default("pending")
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime  @default(now()) @map("next_attempt_at")
+  claimToken    String?   @map("claim_token") @db.Uuid
+  claimedAt     DateTime? @map("claimed_at")
+  lastError     String?   @map("last_error") @db.VarChar(500)
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  payment Payment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@map("invoice_generation_jobs")
 }
 
 /// Invoice/receipt metadata — document may be mock or future provider-hosted.

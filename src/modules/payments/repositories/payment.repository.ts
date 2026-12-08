@@ -41,6 +41,7 @@ export interface PaymentRepository {
   /**
    * Sets status SUCCEEDED and `settlementKey = engagementId`. Throws
    * ConflictException when the engagement already has a settled payment.
+   * Inserts an invoice generation job in the same transaction.
    */
   markSucceeded(input: {
     id: string;
@@ -56,6 +57,16 @@ export interface PaymentRepository {
       failureMessage: string;
     },
   ): Promise<PaymentWithInvoice>;
+  /**
+   * Fails a stale mock `processing` attempt. Returns the row when this caller
+   * won the CAS, otherwise null.
+   */
+  reclaimStale(
+    id: string,
+    staleBefore: Date,
+  ): Promise<PaymentWithInvoice | null>;
+  /** Bounded sweeper for abandoned mock processing rows. */
+  sweepStale(staleBefore: Date, limit: number): Promise<number>;
 }
 
 export const PAYMENT_REPOSITORY = Symbol('PAYMENT_REPOSITORY');

@@ -1,5 +1,7 @@
 import {
+  BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   Logger,
   NotFoundException,
@@ -11,12 +13,16 @@ import {
   JobApplicationStatus,
   JobListingStatus,
   JobPricingType,
+  MediaPurpose,
+  MediaStatus,
   Prisma,
   WorkEngagementSource,
   WorkEngagementStatus,
   WorkRequestEventType,
+  WorkRequestSource,
   WorkRequestStatus,
   type EngagementReview,
+  type WorkRequest,
 } from '@prisma/client';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
 import { canSaveJob, SAVED_JOB_CLOSED_FAMILY, savedJobWhere } from '../saved-job.query';
@@ -49,7 +55,10 @@ import {
   scheduleFromAgreedDeadline,
   scheduleFromDuration,
 } from '../engagement-schedule';
+import { attachmentsLocked } from '../review-state';
+import { asWorkRequestConflict, workRequestChanged } from '../work-request-conflict';
 import type {
+  ApplicationStatusChange,
   CreateListingInput,
   CreateWorkRequestInput,
   JobApplicationWithRelations,
@@ -63,6 +72,8 @@ import type {
   WorkEngagementWithRelations,
   WorkRequestAttachmentWithMedia,
   WorkRequestEventInput,
+  WorkRequestStep,
+  WorkRequestTransitionInput,
   WorkRequestUnreadSummary,
   WorkRequestWithRelations,
 } from './marketplace.repository';
@@ -542,31 +553,197 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
     });
   }
 
-  updateApplicationStatus(
-    id: string,
-    status: JobApplicationStatus,
+  async updateApplicationStatus(
+    input: ApplicationStatusChange,
   ): Promise<JobApplicationWithRelations> {
-    const write = (tx: Prisma.TransactionClient | PrismaService) =>
-      tx.jobApplication.update({
-        where: { id },
-        data: { status },
-        include: {
-          applicant: { select: { ...partySelect, accountType: true } },
-          listing: { include: applicationListingInclude },
-        },
+    await this.workRequestTransaction(async (tx) => {
+      const owner = await tx.jobApplication.findUnique({
+        where: { id: input.id },
+        select: { listingId: true },
       });
-    if (status !== JobApplicationStatus.accepted) return write(this.prisma);
-    return this.prisma.$transaction(async (tx) => {
-      const application = await tx.jobApplication.findUnique({
-        where: { id },
-        select: {
-          applicantId: true,
-          listing: { select: { posterId: true } },
-        },
-      });
+      if (!owner) throw new NotFoundException('Application not found');
+      if (input.reviewer) {
+        const listings = await tx.$queryRaw<
+          Array<{ poster_id: string; status: JobListingStatus }>
+        >`
+          SELECT poster_id::text AS poster_id, status::text AS status
+          FROM job_listings
+          WHERE id = ${owner.listingId}::uuid
+          FOR SHARE
+        `;
+        const listing = listings[0];
+        if (!listing || listing.poster_id !== input.actorId) {
+          throw new ForbiddenException(
+            'Only the listing owner can review applications',
+          );
+        }
+        if (
+          listing.status === JobListingStatus.archived ||
+          listing.status === JobListingStatus.closed
+        ) {
+          throw workRequestChanged();
+        }
+      }
+
+      let request: WorkRequest | null = null;
+      if (input.workRequest) {
+        request = await this.lockWorkRequest(tx, input.workRequest.id);
+        if (
+          request.jobApplicationId !== input.id ||
+          request.revision !== input.workRequest.expectedRevision
+        ) {
+          throw workRequestChanged();
+        }
+      }
+
+      const application = await this.lockApplication(tx, input.id);
       if (!application) throw new NotFoundException('Application not found');
-      await assertPairOpen(tx, application.applicantId, application.listing.posterId);
-      return write(tx);
+      if (!input.reviewer && application.applicant_id !== input.actorId) {
+        throw new ForbiddenException('Only the applicant can withdraw');
+      }
+      if (application.status !== input.expectedStatus) throw workRequestChanged();
+      if (input.status === JobApplicationStatus.accepted) {
+        await assertPairOpen(tx, application.applicant_id, application.poster_id);
+      }
+
+      if (request && input.workRequest?.step) {
+        await this.applyWorkRequestStep(
+          tx,
+          request,
+          input.workRequest.expectedRevision,
+          input.workRequest.step,
+        );
+      }
+      const moved = await tx.jobApplication.updateMany({
+        where: { id: input.id, status: input.expectedStatus },
+        data: { status: input.status },
+      });
+      if (moved.count !== 1) throw workRequestChanged();
+    });
+    return this.prisma.jobApplication.findUniqueOrThrow({
+      where: { id: input.id },
+      include: {
+        applicant: { select: { ...partySelect, accountType: true } },
+        listing: { include: applicationListingInclude },
+      },
+    });
+  }
+
+  private async workRequestTransaction<T>(
+    fn: (tx: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await this.prisma.$transaction(fn, {
+        maxWait: 5_000,
+        timeout: 10_000,
+      });
+    } catch (err) {
+      throw asWorkRequestConflict(err);
+    }
+  }
+
+  /** Row lock first, then the full row, so every decision reads committed state. */
+  private async lockWorkRequest(
+    tx: Prisma.TransactionClient,
+    id: string,
+  ): Promise<WorkRequest> {
+    await tx.$executeRaw`
+      SELECT id FROM work_requests
+      WHERE id = ${id}::uuid AND deleted_at IS NULL
+      FOR UPDATE
+    `;
+    const request = await tx.workRequest.findFirst({
+      where: { id, deletedAt: null },
+    });
+    if (!request) throw new NotFoundException('Work request not found');
+    return request;
+  }
+
+  private async lockApplication(
+    tx: Prisma.TransactionClient,
+    id: string,
+  ): Promise<
+    | { status: JobApplicationStatus; applicant_id: string; poster_id: string }
+    | null
+  > {
+    const rows = await tx.$queryRaw<
+      Array<{ status: JobApplicationStatus; applicant_id: string; poster_id: string }>
+    >`
+      SELECT a.status::text AS status,
+             a.applicant_id::text AS applicant_id,
+             l.poster_id::text AS poster_id
+      FROM job_applications a
+      JOIN job_listings l ON l.id = a.listing_id
+      WHERE a.id = ${id}::uuid
+      FOR UPDATE OF a
+    `;
+    return rows[0] ?? null;
+  }
+
+  /**
+   * Party, status, and revision are rechecked on the locked row. Parties and
+   * source never change, and the revision covers every negotiation field, so
+   * a match means the caller's role and turn decisions still hold.
+   */
+  private async applyWorkRequestStep(
+    tx: Prisma.TransactionClient,
+    request: WorkRequest,
+    expectedRevision: number,
+    step: WorkRequestStep,
+  ): Promise<void> {
+    const sideUserId =
+      step.actorSide === 'sender' ? request.senderUserId : request.recipientUserId;
+    if (sideUserId !== step.actorId) {
+      throw new ForbiddenException('You are not a party to this request');
+    }
+    if (request.revision !== expectedRevision || request.status !== step.from) {
+      throw workRequestChanged();
+    }
+    if (step.to === WorkRequestStatus.changes_requested) {
+      await assertPairOpen(tx, request.clientUserId, request.providerUserId);
+    }
+    const data = step.data;
+    const moved = await tx.workRequest.updateMany({
+      where: {
+        id: request.id,
+        status: step.from,
+        revision: expectedRevision,
+        deletedAt: null,
+      },
+      data: {
+        status: step.to,
+        // The actor has seen what they just did; only the other side is unread.
+        ...(step.actorSide === 'sender'
+          ? { senderLastViewedAt: new Date() }
+          : { recipientLastViewedAt: new Date() }),
+        ...(data?.proposedTerms !== undefined
+          ? {
+              proposedTermsJson:
+                data.proposedTerms === null
+                  ? Prisma.DbNull
+                  : toJson(data.proposedTerms),
+            }
+          : {}),
+        ...(data?.agreedTerms
+          ? { agreedTermsJson: toJson(data.agreedTerms) }
+          : {}),
+        ...(data?.proposedByUserId !== undefined
+          ? { proposedByUserId: data.proposedByUserId }
+          : {}),
+        ...(data?.proposalComment !== undefined
+          ? { proposalComment: data.proposalComment }
+          : {}),
+        ...(data?.rejectionComment !== undefined
+          ? { rejectionComment: data.rejectionComment }
+          : {}),
+      },
+    });
+    if (moved.count !== 1) throw workRequestChanged();
+    await tx.workRequestEvent.create({
+      data: {
+        workRequestId: request.id,
+        ...this.workRequestEventData(step.event, step.from, step.to),
+      },
     });
   }
 
@@ -946,65 +1123,34 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
     return updated;
   }
 
-  async updateWorkRequest(input: {
-    id: string;
-    from: WorkRequestStatus;
-    to: WorkRequestStatus;
-    actorSide: 'sender' | 'recipient';
-    event: WorkRequestEventInput;
-    data?: {
-      proposedTerms?: WorkRequestTerms | null;
-      agreedTerms?: WorkRequestTerms;
-      proposedByUserId?: string | null;
-      proposalComment?: string;
-      rejectionComment?: string;
-    };
-  }): Promise<WorkRequestWithRelations> {
-    const write = (tx: Prisma.TransactionClient | PrismaService) =>
-      tx.workRequest.update({
-      where: { id: input.id },
-      data: {
-        status: input.to,
-        // The actor has seen what they just did; only the other side is unread.
-        ...(input.actorSide === 'sender'
-          ? { senderLastViewedAt: new Date() }
-          : { recipientLastViewedAt: new Date() }),
-        ...(input.data?.proposedTerms !== undefined
-          ? {
-              proposedTermsJson:
-                input.data.proposedTerms === null
-                  ? Prisma.DbNull
-                  : toJson(input.data.proposedTerms),
-            }
-          : {}),
-        ...(input.data?.agreedTerms
-          ? { agreedTermsJson: toJson(input.data.agreedTerms) }
-          : {}),
-        ...(input.data?.proposedByUserId !== undefined
-          ? { proposedByUserId: input.data.proposedByUserId }
-          : {}),
-        ...(input.data?.proposalComment !== undefined
-          ? { proposalComment: input.data.proposalComment }
-          : {}),
-        ...(input.data?.rejectionComment !== undefined
-          ? { rejectionComment: input.data.rejectionComment }
-          : {}),
-        events: {
-          create: this.workRequestEventData(input.event, input.from, input.to),
-        },
-      },
-      include: workRequestInclude,
+  async updateWorkRequest(
+    input: WorkRequestTransitionInput,
+  ): Promise<WorkRequestWithRelations> {
+    await this.workRequestTransaction(async (tx) => {
+      const request = await this.lockWorkRequest(tx, input.id);
+      const application = request.jobApplicationId
+        ? await this.lockApplication(tx, request.jobApplicationId)
+        : null;
+      await this.applyWorkRequestStep(tx, request, input.expectedRevision, input);
+      if (input.applicationStatus && application && request.jobApplicationId) {
+        // A selected applicant who never reached an engagement is still
+        // unresolved, so reject/withdraw must release it too.
+        const unresolved =
+          application.status === JobApplicationStatus.submitted ||
+          application.status === JobApplicationStatus.under_review ||
+          (application.status === JobApplicationStatus.accepted &&
+            !request.workEngagementId);
+        if (unresolved) {
+          await tx.jobApplication.updateMany({
+            where: { id: request.jobApplicationId, status: application.status },
+            data: { status: input.applicationStatus },
+          });
+        }
+      }
     });
-    if (input.to !== WorkRequestStatus.changes_requested) return write(this.prisma);
-    return this.prisma.$transaction(async (tx) => {
-      const row = await tx.workRequest.findFirst({
-        where: { id: input.id, deletedAt: null },
-        select: { clientUserId: true, providerUserId: true },
-      });
-      if (!row) throw new NotFoundException('Work request not found');
-      await assertPairOpen(tx, row.clientUserId, row.providerUserId);
-      return write(tx);
-    });
+    const updated = await this.findWorkRequestById(input.id);
+    if (!updated) throw new NotFoundException('Work request not found');
+    return updated;
   }
 
   private workRequestEventData(
@@ -1029,6 +1175,8 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
     eventType: WorkRequestEventType;
     engagementSource: WorkEngagementSource;
     expectedStatus: WorkRequestStatus;
+    expectedRevision: number;
+    requireSelectedApplication: boolean;
     note?: string;
   }): Promise<{
     workRequest: WorkRequestWithRelations;
@@ -1036,29 +1184,39 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
   }> {
     // Writes only. Response graphs are loaded after commit so pooler latency
     // on nested reads cannot expire the interactive transaction.
-    const ids = await this.prisma.$transaction(
-      async (tx) => {
+    const ids = await this.workRequestTransaction(async (tx) => {
       // Row lock prevents double-accept from creating two engagements.
-      await tx.$executeRaw`
-        SELECT id FROM work_requests
-        WHERE id = ${input.workRequestId}::uuid AND deleted_at IS NULL
-        FOR UPDATE
-      `;
-
-      const request = await tx.workRequest.findFirst({
-        where: { id: input.workRequestId, deletedAt: null },
-      });
-      if (!request) throw new NotFoundException('Work request not found');
-      await refuseNewObligation(tx, [request.clientUserId, request.providerUserId]);
-      await assertPairOpen(tx, request.clientUserId, request.providerUserId);
+      const request = await this.lockWorkRequest(tx, input.workRequestId);
+      const application = request.jobApplicationId
+        ? await this.lockApplication(tx, request.jobApplicationId)
+        : null;
+      // Proposed changes are accepted by the sender; original terms by the
+      // recipient, except job postings where only the applicant accepts.
+      const acceptorId =
+        request.status === WorkRequestStatus.changes_requested ||
+        request.source === WorkRequestSource.job_posting
+          ? request.senderUserId
+          : request.recipientUserId;
+      if (acceptorId !== input.actorId) {
+        throw new ForbiddenException('You are not a party to this request');
+      }
       if (request.workEngagementId) {
         throw new ConflictException('This request already has an engagement');
       }
-      if (request.status !== input.expectedStatus) {
-        throw new ConflictException(
-          'This request changed. Refresh and try again.',
-        );
+      if (
+        request.status !== input.expectedStatus ||
+        request.revision !== input.expectedRevision
+      ) {
+        throw workRequestChanged();
       }
+      if (
+        input.requireSelectedApplication &&
+        application?.status !== JobApplicationStatus.accepted
+      ) {
+        throw workRequestChanged();
+      }
+      await refuseNewObligation(tx, [request.clientUserId, request.providerUserId]);
+      await assertPairOpen(tx, request.clientUserId, request.providerUserId);
       if (
         request.status !== WorkRequestStatus.pending &&
         request.status !== WorkRequestStatus.changes_requested &&
@@ -1129,6 +1287,7 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
         where: {
           id: request.id,
           status: request.status,
+          revision: request.revision,
           workEngagementId: null,
         },
         data: {
@@ -1158,10 +1317,7 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
       });
 
       return { workRequestId: request.id, engagementId: engagement.id };
-      },
-      // Defense in depth for the remaining writes. Hydration is outside.
-      { maxWait: 5_000, timeout: 10_000 },
-    );
+    });
 
     return this.loadAcceptedGraphs(ids.workRequestId, ids.engagementId);
   }
@@ -1338,49 +1494,105 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
     listingId: string;
     actorId: string;
     note: string;
+    expectedStatus: JobListingStatus;
+    listing: { status: JobListingStatus } | { deleted: true };
   }): Promise<number> {
-    return this.prisma.$transaction(async (tx) => {
-      const open = await tx.workRequest.findMany({
-        where: {
-          jobListingId: input.listingId,
-          deletedAt: null,
-          status: {
-            in: [
-              WorkRequestStatus.pending,
-              WorkRequestStatus.changes_requested,
-              WorkRequestStatus.changes_declined,
-            ],
-          },
-        },
-        select: { id: true, status: true, jobApplicationId: true },
+    return this.workRequestTransaction(async (tx) => {
+      const listings = await tx.$queryRaw<
+        Array<{ poster_id: string; status: JobListingStatus; deleted_at: Date | null }>
+      >`
+        SELECT poster_id::text AS poster_id, status::text AS status, deleted_at
+        FROM job_listings
+        WHERE id = ${input.listingId}::uuid
+        FOR NO KEY UPDATE
+      `;
+      const listing = listings[0];
+      if (!listing || listing.deleted_at) {
+        throw new NotFoundException('Job listing not found');
+      }
+      if (listing.poster_id !== input.actorId) {
+        throw new ForbiddenException('You do not own this listing');
+      }
+      if (listing.status !== input.expectedStatus) {
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'LISTING_CHANGED',
+          message: 'This listing changed. Refresh and try again.',
+        });
+      }
+      await tx.jobListing.update({
+        where: { id: input.listingId },
+        data:
+          'deleted' in input.listing
+            ? { deletedAt: new Date() }
+            : { status: input.listing.status },
       });
 
+      const open = await tx.$queryRaw<
+        Array<{
+          id: string;
+          status: WorkRequestStatus;
+          revision: number;
+          job_application_id: string | null;
+        }>
+      >`
+        SELECT id::text AS id,
+               status::text AS status,
+               revision,
+               job_application_id::text AS job_application_id
+        FROM work_requests
+        WHERE job_listing_id = ${input.listingId}::uuid
+          AND deleted_at IS NULL
+          AND status IN ('pending', 'changes_requested', 'changes_declined')
+        ORDER BY id
+        FOR UPDATE
+      `;
+      const applicationIds = open
+        .map((row) => row.job_application_id)
+        .filter((id): id is string => id !== null)
+        .sort();
+      for (const applicationId of applicationIds) {
+        await this.lockApplication(tx, applicationId);
+      }
+
+      let rejected = 0;
       for (const request of open) {
-        await tx.workRequest.update({
-          where: { id: request.id },
+        const moved = await tx.workRequest.updateMany({
+          where: {
+            id: request.id,
+            status: request.status,
+            revision: request.revision,
+            deletedAt: null,
+          },
           data: {
             status: WorkRequestStatus.rejected,
             rejectionComment: input.note,
-            events: {
-              create: {
-                type: WorkRequestEventType.listing_closed,
-                actorId: input.actorId,
-                fromStatus: request.status,
-                toStatus: WorkRequestStatus.rejected,
-                note: input.note,
-              },
-            },
+          },
+        });
+        if (moved.count !== 1) continue;
+        rejected += 1;
+        await tx.workRequestEvent.create({
+          data: {
+            workRequestId: request.id,
+            type: WorkRequestEventType.listing_closed,
+            actorId: input.actorId,
+            fromStatus: request.status,
+            toStatus: WorkRequestStatus.rejected,
+            note: input.note,
           },
         });
 
-        if (request.jobApplicationId) {
+        // An open request has no engagement, so a selected applicant is
+        // released along with the unreviewed ones.
+        if (request.job_application_id) {
           await tx.jobApplication.updateMany({
             where: {
-              id: request.jobApplicationId,
+              id: request.job_application_id,
               status: {
                 in: [
                   JobApplicationStatus.submitted,
                   JobApplicationStatus.under_review,
+                  JobApplicationStatus.accepted,
                 ],
               },
             },
@@ -1389,7 +1601,7 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
         }
       }
 
-      return open.length;
+      return rejected;
     });
   }
 
@@ -1486,15 +1698,100 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
     return { items, total };
   }
 
-  createWorkRequestAttachment(input: {
+  /**
+   * Engagement, then request, then asset — the same order accept, payment,
+   * and cancellation use — so the mutability and cap checks read locked rows.
+   */
+  private async lockMutableAttachmentTarget(
+    tx: Prisma.TransactionClient,
+    workRequestId: string,
+    actorId: string,
+    verb: 'added' | 'removed',
+  ): Promise<WorkRequest> {
+    const head = await tx.workRequest.findFirst({
+      where: { id: workRequestId, deletedAt: null },
+      select: { workEngagementId: true },
+    });
+    if (!head) throw new NotFoundException('Work request not found');
+    let engagementStatus: WorkEngagementStatus | null = null;
+    if (head.workEngagementId) {
+      const rows = await tx.$queryRaw<Array<{ status: WorkEngagementStatus }>>`
+        SELECT status::text AS status FROM work_engagements
+        WHERE id = ${head.workEngagementId}::uuid
+        FOR SHARE
+      `;
+      engagementStatus = rows[0]?.status ?? null;
+    }
+    const request = await this.lockWorkRequest(tx, workRequestId);
+    if (request.workEngagementId !== head.workEngagementId) throw workRequestChanged();
+    if (request.senderUserId !== actorId && request.recipientUserId !== actorId) {
+      throw new ForbiddenException('You are not a party to this request');
+    }
+    if (attachmentsLocked(engagementStatus)) {
+      throw new ForbiddenException('Attachments are locked for this work');
+    }
+    if (
+      request.status !== WorkRequestStatus.pending &&
+      request.status !== WorkRequestStatus.changes_requested &&
+      request.status !== WorkRequestStatus.changes_declined &&
+      request.status !== WorkRequestStatus.pending_payment
+    ) {
+      throw new ForbiddenException(
+        verb === 'added'
+          ? 'Attachments can no longer be added to this request'
+          : 'Attachments can no longer be removed from this request',
+      );
+    }
+    return request;
+  }
+
+  async createWorkRequestAttachment(input: {
     id: string;
     workRequestId: string;
     mediaAssetId: string;
     uploadedByUserId: string;
     originalFileName: string;
+    maxAttachments: number;
   }): Promise<WorkRequestAttachmentWithMedia> {
-    return this.prisma.$transaction(async (tx) => {
+    return this.workRequestTransaction(async (tx) => {
+      await this.lockMutableAttachmentTarget(
+        tx,
+        input.workRequestId,
+        input.uploadedByUserId,
+        'added',
+      );
       await assertAssetAttachable(tx, [input.mediaAssetId]);
+      const asset = await tx.mediaAsset.findUnique({
+        where: { id: input.mediaAssetId },
+        select: { ownerId: true, status: true, purpose: true, deletedAt: true },
+      });
+      if (
+        !asset ||
+        asset.ownerId !== input.uploadedByUserId ||
+        asset.status !== MediaStatus.ready ||
+        asset.deletedAt
+      ) {
+        throw new BadRequestException(
+          'One or more media assets are missing, not ready, or not owned by you',
+        );
+      }
+      if (asset.purpose !== MediaPurpose.work_request) {
+        throw new BadRequestException(
+          'Media asset must be uploaded with purpose work_request',
+        );
+      }
+      const live = await tx.workRequestAttachment.findMany({
+        where: { workRequestId: input.workRequestId, deletedAt: null },
+        select: { mediaAssetId: true },
+      });
+      if (live.some((row) => row.mediaAssetId === input.mediaAssetId)) {
+        throw new ConflictException('This file is already attached');
+      }
+      if (live.length >= input.maxAttachments) {
+        throw new BadRequestException(
+          `A work request can have at most ${input.maxAttachments} attachments`,
+        );
+      }
       return tx.workRequestAttachment.create({
         data: {
           id: input.id,
@@ -1528,10 +1825,34 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
     });
   }
 
-  async softDeleteWorkRequestAttachment(attachmentId: string): Promise<void> {
-    await this.prisma.workRequestAttachment.update({
-      where: { id: attachmentId },
-      data: { deletedAt: new Date() },
+  async softDeleteWorkRequestAttachment(input: {
+    workRequestId: string;
+    attachmentId: string;
+    actorId: string;
+  }): Promise<void> {
+    await this.workRequestTransaction(async (tx) => {
+      await this.lockMutableAttachmentTarget(
+        tx,
+        input.workRequestId,
+        input.actorId,
+        'removed',
+      );
+      const attachment = await tx.workRequestAttachment.findFirst({
+        where: {
+          id: input.attachmentId,
+          workRequestId: input.workRequestId,
+          deletedAt: null,
+        },
+        select: { uploadedByUserId: true },
+      });
+      if (!attachment) throw new NotFoundException('Attachment not found');
+      if (attachment.uploadedByUserId !== input.actorId) {
+        throw new ForbiddenException('Only the uploader can remove this file');
+      }
+      await tx.workRequestAttachment.updateMany({
+        where: { id: input.attachmentId, deletedAt: null },
+        data: { deletedAt: new Date() },
+      });
     });
   }
 

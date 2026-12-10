@@ -139,12 +139,34 @@ export class DeletionClosureService {
         staffMemberId = member.id;
       }
 
+      // Marketplace order: listings, engagements, requests, applications, users.
+      // NO KEY UPDATE leaves room for acceptance's foreign-key check on the listing.
+      await tx.$queryRaw`
+        SELECT id FROM job_listings
+        WHERE poster_id = ${userId}::uuid AND deleted_at IS NULL
+        ORDER BY id
+        FOR NO KEY UPDATE
+      `;
       await tx.$queryRaw`
         SELECT id FROM work_engagements
         WHERE deleted_at IS NULL
           AND (client_id = ${userId}::uuid OR provider_id = ${userId}::uuid)
         ORDER BY id
         FOR UPDATE
+      `;
+      await tx.$queryRaw`
+        SELECT id FROM work_requests
+        WHERE deleted_at IS NULL
+          AND (sender_user_id = ${userId}::uuid OR recipient_user_id = ${userId}::uuid)
+        ORDER BY id
+        FOR UPDATE
+      `;
+      await tx.$queryRaw`
+        SELECT a.id FROM job_applications a
+        JOIN job_listings l ON l.id = a.listing_id
+        WHERE a.applicant_id = ${userId}::uuid OR l.poster_id = ${userId}::uuid
+        ORDER BY a.id
+        FOR UPDATE OF a
       `;
       await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId}::uuid FOR UPDATE`;
       const user = await tx.user.findUnique({

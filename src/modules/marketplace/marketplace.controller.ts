@@ -33,6 +33,7 @@ import {
   PatchApplicationDto,
   RequestWorkChangesDto,
   UpdateJobListingDto,
+  WorkRequestActionDto,
   WorkRequestCommentDto,
 } from './dto/marketplace.dto';
 import {
@@ -310,8 +311,9 @@ export class WorkRequestsController {
   accept(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
+    @Body() dto: WorkRequestActionDto,
   ): Promise<AcceptWorkRequestResponseDto> {
-    return this.marketplace.acceptWorkRequest(user.sub, id);
+    return this.marketplace.acceptWorkRequest(user.sub, id, dto);
   }
 
   @Post(':id/request-changes')
@@ -327,8 +329,9 @@ export class WorkRequestsController {
   acceptChanges(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
+    @Body() dto: WorkRequestActionDto,
   ): Promise<AcceptWorkRequestResponseDto> {
-    return this.marketplace.acceptWorkRequestChanges(user.sub, id);
+    return this.marketplace.acceptWorkRequestChanges(user.sub, id, dto);
   }
 
   @Post(':id/decline-changes')
@@ -345,8 +348,9 @@ export class WorkRequestsController {
   cancelChanges(
     @CurrentUser() user: JwtPayload,
     @Param('id') id: string,
+    @Body() dto: WorkRequestActionDto,
   ): Promise<WorkRequestResponseDto> {
-    return this.marketplace.cancelWorkRequestChanges(user.sub, id);
+    return this.marketplace.cancelWorkRequestChanges(user.sub, id, dto);
   }
 
   @Post(':id/reject')

@@ -580,6 +580,7 @@ describe('MarketplaceService', () => {
     proposedByUserId: null,
     proposalComment: '',
     rejectionComment: '',
+    revision: 0,
     senderLastViewedAt: new Date(),
     recipientLastViewedAt: null,
     deletedAt: null,
@@ -703,8 +704,12 @@ describe('MarketplaceService', () => {
           listingId: 'list-1',
           actorId: 'biz-1',
           note: 'Listing was closed',
+          expectedStatus: JobListingStatus.open,
+          listing: { status: JobListingStatus.closed },
         },
       );
+      // The status change commits with the sweep, not separately.
+      expect(marketplace.updateListing).not.toHaveBeenCalled();
     });
 
     it('rejects open work requests when a listing is archived', async () => {
@@ -724,6 +729,8 @@ describe('MarketplaceService', () => {
           listingId: 'list-1',
           actorId: 'biz-1',
           note: 'Listing was archived',
+          expectedStatus: JobListingStatus.open,
+          listing: { status: JobListingStatus.archived },
         },
       );
     });
@@ -739,9 +746,11 @@ describe('MarketplaceService', () => {
           listingId: 'list-1',
           actorId: 'biz-1',
           note: 'Listing was deleted',
+          expectedStatus: JobListingStatus.open,
+          listing: { deleted: true },
         },
       );
-      expect(marketplace.softDeleteListing).toHaveBeenCalledWith('list-1');
+      expect(marketplace.softDeleteListing).not.toHaveBeenCalled();
     });
   });
 
@@ -1087,10 +1096,14 @@ describe('MarketplaceService', () => {
 
       expect(result).not.toHaveProperty('engagement');
       expect(result).toHaveProperty('workRequest');
-      expect(marketplace.updateApplicationStatus).toHaveBeenCalledWith(
-        'app-1',
-        JobApplicationStatus.accepted,
-      );
+      expect(marketplace.updateApplicationStatus).toHaveBeenCalledWith({
+        id: 'app-1',
+        status: JobApplicationStatus.accepted,
+        actorId: 'biz-1',
+        expectedStatus: application.status,
+        reviewer: true,
+        workRequest: { id: 'wr-1', expectedRevision: 0 },
+      });
       expect(marketplace.acceptWorkRequestTransactional).not.toHaveBeenCalled();
       expect(marketplace.updateListing).not.toHaveBeenCalled();
       // The applicant is told to review and accept.
@@ -1178,10 +1191,51 @@ describe('MarketplaceService', () => {
         status: JobApplicationStatus.rejected,
       });
 
-      expect(marketplace.updateWorkRequest).toHaveBeenCalledWith(
+      // One commit for the request and the application.
+      expect(marketplace.updateWorkRequest).not.toHaveBeenCalled();
+      expect(marketplace.updateApplicationStatus).toHaveBeenCalledWith(
         expect.objectContaining({
-          to: WorkRequestStatus.rejected,
-          actorSide: 'recipient',
+          id: 'app-1',
+          status: JobApplicationStatus.rejected,
+          reviewer: true,
+          workRequest: expect.objectContaining({
+            id: 'wr-1',
+            expectedRevision: 0,
+            step: expect.objectContaining({
+              to: WorkRequestStatus.rejected,
+              actorSide: 'recipient',
+              actorId: 'biz-1',
+            }),
+          }),
+        }),
+      );
+    });
+
+    it('withdraws the application and its open request in one call', async () => {
+      marketplace.findApplicationById.mockResolvedValue(application);
+      marketplace.findWorkRequestByApplicationId.mockResolvedValue(
+        workRequest(),
+      );
+      marketplace.updateApplicationStatus.mockResolvedValue({
+        ...application,
+        status: JobApplicationStatus.withdrawn,
+      });
+
+      await service.patchApplication('tal-1', 'app-1', {
+        status: JobApplicationStatus.withdrawn,
+      });
+
+      expect(marketplace.updateWorkRequest).not.toHaveBeenCalled();
+      expect(marketplace.updateApplicationStatus).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reviewer: false,
+          workRequest: expect.objectContaining({
+            step: expect.objectContaining({
+              to: WorkRequestStatus.withdrawn,
+              actorSide: 'sender',
+              actorId: 'tal-1',
+            }),
+          }),
         }),
       );
     });
@@ -1533,7 +1587,7 @@ describe('MarketplaceService', () => {
         engagement,
       });
 
-      const result = await service.acceptWorkRequest('tal-1', 'wr-1');
+      const result = await service.acceptWorkRequest('tal-1', 'wr-1', { expectedRevision: 0 });
 
       expect(result.engagement.status).toBe(
         WorkEngagementStatus.pending_payment,
@@ -1556,7 +1610,7 @@ describe('MarketplaceService', () => {
       );
 
       await expect(
-        service.acceptWorkRequest('biz-1', 'wr-1'),
+        service.acceptWorkRequest('biz-1', 'wr-1', { expectedRevision: 0 }),
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
@@ -1571,7 +1625,7 @@ describe('MarketplaceService', () => {
         engagement,
       });
 
-      const result = await service.acceptWorkRequest('tal-1', 'wr-1');
+      const result = await service.acceptWorkRequest('tal-1', 'wr-1', { expectedRevision: 0 });
 
       expect(result.engagement.status).toBe(
         WorkEngagementStatus.pending_payment,
@@ -1595,7 +1649,7 @@ describe('MarketplaceService', () => {
         workRequest({ jobApplication: selectedApplication }),
       );
 
-      await expect(service.acceptWorkRequest('biz-1', 'wr-1')).rejects.toThrow(
+      await expect(service.acceptWorkRequest('biz-1', 'wr-1', { expectedRevision: 0 })).rejects.toThrow(
         /cannot accept a job application/,
       );
       expect(marketplace.acceptWorkRequestTransactional).not.toHaveBeenCalled();
@@ -1605,7 +1659,7 @@ describe('MarketplaceService', () => {
       marketplace.findWorkRequestById.mockResolvedValue(workRequest());
 
       await expect(
-        service.acceptWorkRequest('tal-1', 'wr-1'),
+        service.acceptWorkRequest('tal-1', 'wr-1', { expectedRevision: 0 }),
       ).rejects.toBeInstanceOf(ForbiddenException);
       expect(marketplace.acceptWorkRequestTransactional).not.toHaveBeenCalled();
     });
@@ -1622,7 +1676,7 @@ describe('MarketplaceService', () => {
       );
 
       await expect(
-        service.acceptWorkRequest('tal-1', 'wr-1'),
+        service.acceptWorkRequest('tal-1', 'wr-1', { expectedRevision: 0 }),
       ).rejects.toBeInstanceOf(BadRequestException);
       expect(marketplace.acceptWorkRequestTransactional).not.toHaveBeenCalled();
     });
@@ -1780,7 +1834,7 @@ describe('MarketplaceService', () => {
         engagement,
       });
 
-      await service.acceptWorkRequestChanges('tal-1', 'wr-1');
+      await service.acceptWorkRequestChanges('tal-1', 'wr-1', { expectedRevision: 0 });
 
       expect(marketplace.acceptWorkRequestTransactional).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1803,7 +1857,7 @@ describe('MarketplaceService', () => {
       );
 
       await expect(
-        service.acceptWorkRequestChanges('tal-1', 'wr-1'),
+        service.acceptWorkRequestChanges('tal-1', 'wr-1', { expectedRevision: 0 }),
       ).rejects.toBeInstanceOf(ForbiddenException);
       expect(marketplace.acceptWorkRequestTransactional).not.toHaveBeenCalled();
     });
@@ -1822,6 +1876,7 @@ describe('MarketplaceService', () => {
       );
 
       await service.declineWorkRequestChanges('tal-1', 'wr-1', {
+        expectedRevision: 0,
         comment: 'Too expensive',
       });
 
@@ -1860,7 +1915,7 @@ describe('MarketplaceService', () => {
         engagement,
       });
 
-      await service.acceptWorkRequest('biz-1', 'wr-1');
+      await service.acceptWorkRequest('biz-1', 'wr-1', { expectedRevision: 0 });
 
       expect(marketplace.acceptWorkRequestTransactional).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1939,10 +1994,15 @@ describe('MarketplaceService', () => {
 
       await service.rejectWorkRequest('biz-1', 'wr-1', { comment: 'Not now' });
 
-      expect(marketplace.updateApplicationStatus).toHaveBeenCalledWith(
-        'app-1',
-        JobApplicationStatus.rejected,
+      expect(marketplace.updateWorkRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: WorkRequestStatus.rejected,
+          actorId: 'biz-1',
+          expectedRevision: 0,
+          applicationStatus: JobApplicationStatus.rejected,
+        }),
       );
+      expect(marketplace.updateApplicationStatus).not.toHaveBeenCalled();
     });
 
     it('releases a selected applicant when the poster rejects before the talent accepts', async () => {
@@ -1960,9 +2020,10 @@ describe('MarketplaceService', () => {
 
       await service.rejectWorkRequest('biz-1', 'wr-1', {});
 
-      expect(marketplace.updateApplicationStatus).toHaveBeenCalledWith(
-        'app-1',
-        JobApplicationStatus.rejected,
+      expect(marketplace.updateWorkRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          applicationStatus: JobApplicationStatus.rejected,
+        }),
       );
     });
 
@@ -1974,10 +2035,108 @@ describe('MarketplaceService', () => {
 
       await service.withdrawWorkRequest('tal-1', 'wr-1', {});
 
-      expect(marketplace.updateApplicationStatus).toHaveBeenCalledWith(
-        'app-1',
-        JobApplicationStatus.withdrawn,
+      expect(marketplace.updateWorkRequest).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: WorkRequestStatus.withdrawn,
+          actorId: 'tal-1',
+          applicationStatus: JobApplicationStatus.withdrawn,
+        }),
       );
+      expect(marketplace.updateApplicationStatus).not.toHaveBeenCalled();
+    });
+
+    it('refuses a stale client revision before writing', async () => {
+      marketplace.findWorkRequestById.mockResolvedValue(
+        workRequest({ revision: 3 }),
+      );
+
+      await expect(
+        service.withdrawWorkRequest('tal-1', 'wr-1', { expectedRevision: 2 }),
+      ).rejects.toMatchObject({
+        response: { code: 'WORK_REQUEST_CHANGED' },
+      });
+      expect(marketplace.updateWorkRequest).not.toHaveBeenCalled();
+    });
+
+    it('requires an app update before accepting or declining without a displayed revision', async () => {
+      const proposal = workRequest({
+        status: WorkRequestStatus.changes_requested,
+        proposedTermsJson: { ...terms, money: { amount: 900, currency: 'SAR' } },
+        proposedByUserId: 'biz-1',
+        jobApplication: selectedApplication,
+      });
+      marketplace.findWorkRequestById.mockResolvedValue(proposal);
+      const updateRequired = {
+        status: 426,
+        response: { code: 'APP_UPDATE_REQUIRED' },
+      };
+
+      await expect(
+        service.acceptWorkRequestChanges('tal-1', 'wr-1', {}),
+      ).rejects.toMatchObject(updateRequired);
+      await expect(
+        service.declineWorkRequestChanges('tal-1', 'wr-1', { comment: 'no' }),
+      ).rejects.toMatchObject(updateRequired);
+      marketplace.findWorkRequestById.mockResolvedValue(
+        workRequest({
+          status: WorkRequestStatus.pending,
+          jobApplication: selectedApplication,
+        }),
+      );
+      await expect(
+        service.acceptWorkRequest('tal-1', 'wr-1'),
+      ).rejects.toMatchObject(updateRequired);
+      expect(marketplace.acceptWorkRequestTransactional).not.toHaveBeenCalled();
+      expect(marketplace.updateWorkRequest).not.toHaveBeenCalled();
+    });
+
+    it('submits the displayed revision rather than the latest read', async () => {
+      marketplace.findWorkRequestById.mockResolvedValue(
+        workRequest({
+          status: WorkRequestStatus.changes_requested,
+          proposedTermsJson: { ...terms, money: { amount: 900, currency: 'SAR' } },
+          proposedByUserId: 'biz-1',
+          jobApplication: selectedApplication,
+          revision: 4,
+        }),
+      );
+      marketplace.acceptWorkRequestTransactional.mockResolvedValue({
+        workRequest: workRequest({ status: WorkRequestStatus.pending_payment }),
+        engagement,
+      });
+
+      await expect(
+        service.acceptWorkRequestChanges('tal-1', 'wr-1', { expectedRevision: 3 }),
+      ).rejects.toMatchObject({ response: { code: 'WORK_REQUEST_CHANGED' } });
+      expect(marketplace.acceptWorkRequestTransactional).not.toHaveBeenCalled();
+
+      await service.acceptWorkRequestChanges('tal-1', 'wr-1', {
+        expectedRevision: 4,
+      });
+      expect(marketplace.acceptWorkRequestTransactional).toHaveBeenCalledWith(
+        expect.objectContaining({ expectedRevision: 4 }),
+      );
+    });
+
+    it('keeps exits and own-proposal withdrawal available to older apps', async () => {
+      marketplace.findWorkRequestById.mockResolvedValue(
+        workRequest({
+          status: WorkRequestStatus.changes_requested,
+          proposedTermsJson: terms,
+          proposedByUserId: 'biz-1',
+        }),
+      );
+      marketplace.updateWorkRequest.mockResolvedValue(workRequest());
+
+      await service.cancelWorkRequestChanges('biz-1', 'wr-1');
+      await service.withdrawWorkRequest('tal-1', 'wr-1', {});
+      marketplace.findWorkRequestById.mockResolvedValue(workRequest());
+      await service.rejectWorkRequest('biz-1', 'wr-1', {});
+
+      expect(marketplace.updateWorkRequest).toHaveBeenCalledTimes(3);
+      for (const [input] of marketplace.updateWorkRequest.mock.calls) {
+        expect(input).toMatchObject({ expectedRevision: 0 });
+      }
     });
 
     it('lets the recipient withdraw then request changes again with new terms', async () => {

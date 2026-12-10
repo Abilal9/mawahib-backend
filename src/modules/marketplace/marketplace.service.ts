@@ -71,6 +71,7 @@ import {
   PatchApplicationDto,
   RequestWorkChangesDto,
   UpdateJobListingDto,
+  WorkRequestActionDto,
   WorkRequestCommentDto,
 } from './dto/marketplace.dto';
 import {
@@ -129,6 +130,7 @@ import {
 } from './work-request-terms';
 import { acceptedGoogleMapsUrl } from './google-maps-url';
 import { attachmentsLocked } from './review-state';
+import { appUpdateRequired, workRequestChanged } from './work-request-conflict';
 
 /** Cap per work request so a party cannot fill storage with attachments. */
 const MAX_WORK_REQUEST_ATTACHMENTS = 10;
@@ -255,15 +257,9 @@ export class MarketplaceService {
   ): Promise<JobListingResponseDto> {
     const listing = await this.requireOwnedListing(userId, listingId);
     assertListingTransition(listing.status, dto.status);
-    const updated = await this.marketplace.updateListing(listingId, {
-      status: dto.status,
-      postedAt:
-        dto.status === JobListingStatus.open && !listing.postedAt
-          ? new Date()
-          : undefined,
-    });
-    // Leaving the open marketplace must close open negotiations. Accepted
-    // engagements keep running; reopen does not resurrect rejected requests.
+    // Leaving the open marketplace must close open negotiations in the same
+    // commit. Accepted engagements keep running; reopen does not resurrect
+    // rejected requests.
     if (
       dto.status === JobListingStatus.closed ||
       dto.status === JobListingStatus.archived
@@ -275,19 +271,32 @@ export class MarketplaceService {
           dto.status === JobListingStatus.archived
             ? 'Listing was archived'
             : 'Listing was closed',
+        expectedStatus: listing.status,
+        listing: { status: dto.status },
       });
+      const closed = await this.marketplace.findListingById(listingId);
+      if (!closed) throw new NotFoundException('Job listing not found');
+      return JobListingResponseDto.fromEntity(closed);
     }
+    const updated = await this.marketplace.updateListing(listingId, {
+      status: dto.status,
+      postedAt:
+        dto.status === JobListingStatus.open && !listing.postedAt
+          ? new Date()
+          : undefined,
+    });
     return JobListingResponseDto.fromEntity(updated);
   }
 
   async softDeleteListing(userId: string, listingId: string): Promise<void> {
-    await this.requireOwnedListing(userId, listingId);
+    const listing = await this.requireOwnedListing(userId, listingId);
     await this.marketplace.rejectOpenWorkRequestsForListing({
       listingId,
       actorId: userId,
       note: 'Listing was deleted',
+      expectedStatus: listing.status,
+      listing: { deleted: true },
     });
-    await this.marketplace.softDeleteListing(listingId);
   }
 
   async getListing(
@@ -524,23 +533,32 @@ export class MarketplaceService {
       }
       const workRequest =
         await this.marketplace.findWorkRequestByApplicationId(applicationId);
-      if (workRequest && this.isOpen(workRequest)) {
-        await this.marketplace.updateWorkRequest({
-          id: workRequest.id,
-          from: workRequest.status,
-          to: WorkRequestStatus.withdrawn,
-          actorSide: 'sender',
-          event: {
-            type: WorkRequestEventType.withdrawn,
-            actorId: userId,
-            note: 'Application withdrawn',
-          },
-        });
-      }
-      const updated = await this.marketplace.updateApplicationStatus(
-        applicationId,
-        JobApplicationStatus.withdrawn,
-      );
+      const updated = await this.marketplace.updateApplicationStatus({
+        id: applicationId,
+        status: JobApplicationStatus.withdrawn,
+        actorId: userId,
+        expectedStatus: application.status,
+        reviewer: false,
+        workRequest: workRequest
+          ? {
+              id: workRequest.id,
+              expectedRevision: workRequest.revision,
+              step: this.isOpen(workRequest)
+                ? {
+                    from: workRequest.status,
+                    to: WorkRequestStatus.withdrawn,
+                    actorSide: 'sender',
+                    actorId: userId,
+                    event: {
+                      type: WorkRequestEventType.withdrawn,
+                      actorId: userId,
+                      note: 'Application withdrawn',
+                    },
+                  }
+                : undefined,
+            }
+          : undefined,
+      });
       return JobApplicationResponseDto.fromEntity(updated);
     }
 
@@ -571,10 +589,17 @@ export class MarketplaceService {
       if (!this.isOpen(workRequest)) {
         throw new ForbiddenException('Request is no longer open');
       }
-      const selected = await this.marketplace.updateApplicationStatus(
-        applicationId,
-        JobApplicationStatus.accepted,
-      );
+      const selected = await this.marketplace.updateApplicationStatus({
+        id: applicationId,
+        status: JobApplicationStatus.accepted,
+        actorId: userId,
+        expectedStatus: application.status,
+        reviewer: true,
+        workRequest: {
+          id: workRequest.id,
+          expectedRevision: workRequest.revision,
+        },
+      });
       await this.notifyWorkRequestEvent({
         recipientId: application.applicantId,
         actorId: userId,
@@ -588,28 +613,36 @@ export class MarketplaceService {
       };
     }
 
-    if (dto.status === JobApplicationStatus.rejected) {
-      const workRequest =
-        await this.marketplace.findWorkRequestByApplicationId(applicationId);
-      if (workRequest && this.isOpen(workRequest)) {
-        await this.marketplace.updateWorkRequest({
-          id: workRequest.id,
-          from: workRequest.status,
-          to: WorkRequestStatus.rejected,
-          actorSide: 'recipient',
-          event: {
-            type: WorkRequestEventType.rejected,
-            actorId: userId,
-            note: 'Application rejected',
-          },
-        });
-      }
-    }
-
-    const updated = await this.marketplace.updateApplicationStatus(
-      applicationId,
-      dto.status,
-    );
+    const workRequest =
+      dto.status === JobApplicationStatus.rejected
+        ? await this.marketplace.findWorkRequestByApplicationId(applicationId)
+        : null;
+    const updated = await this.marketplace.updateApplicationStatus({
+      id: applicationId,
+      status: dto.status,
+      actorId: userId,
+      expectedStatus: application.status,
+      reviewer: true,
+      workRequest: workRequest
+        ? {
+            id: workRequest.id,
+            expectedRevision: workRequest.revision,
+            step: this.isOpen(workRequest)
+              ? {
+                  from: workRequest.status,
+                  to: WorkRequestStatus.rejected,
+                  actorSide: 'recipient',
+                  actorId: userId,
+                  event: {
+                    type: WorkRequestEventType.rejected,
+                    actorId: userId,
+                    note: 'Application rejected',
+                  },
+                }
+              : undefined,
+          }
+        : undefined,
+    });
     return JobApplicationResponseDto.fromEntity(updated);
   }
 
@@ -1108,8 +1141,13 @@ export class MarketplaceService {
   async acceptWorkRequest(
     userId: string,
     id: string,
+    dto: WorkRequestActionDto = {},
   ): Promise<AcceptWorkRequestResponseDto> {
     const request = await this.requireAcceptor(userId, id);
+    const displayedRevision = requireDisplayedRevision(
+      request,
+      dto.expectedRevision,
+    );
     // After a decline, the acceptor may still accept the original terms.
     if (
       request.status !== WorkRequestStatus.pending &&
@@ -1125,6 +1163,7 @@ export class MarketplaceService {
       parseTerms(request.termsJson),
       WorkRequestEventType.accepted,
       'Request accepted — pending payment',
+      displayedRevision,
     );
     await this.notifyWorkRequestEvent({
       recipientId:
@@ -1154,6 +1193,7 @@ export class MarketplaceService {
     dto: RequestWorkChangesDto,
   ): Promise<WorkRequestResponseDto> {
     const request = await this.requireRecipient(userId, id);
+    assertExpectedRevision(request, dto.expectedRevision);
     if (
       request.status !== WorkRequestStatus.pending &&
       request.status !== WorkRequestStatus.changes_declined
@@ -1207,9 +1247,11 @@ export class MarketplaceService {
     const proposed = mergeTerms(previous, patch);
     const updated = await this.marketplace.updateWorkRequest({
       id: request.id,
+      expectedRevision: dto.expectedRevision ?? request.revision,
       from: request.status,
       to: WorkRequestStatus.changes_requested,
       actorSide: 'recipient',
+      actorId: userId,
       event: {
         type: WorkRequestEventType.changes_requested,
         actorId: userId,
@@ -1228,8 +1270,13 @@ export class MarketplaceService {
   async acceptWorkRequestChanges(
     userId: string,
     id: string,
+    dto: WorkRequestActionDto = {},
   ): Promise<AcceptWorkRequestResponseDto> {
     const request = await this.requireSender(userId, id);
+    const displayedRevision = requireDisplayedRevision(
+      request,
+      dto.expectedRevision,
+    );
     if (request.status !== WorkRequestStatus.changes_requested) {
       throw new ForbiddenException('No proposed changes to accept');
     }
@@ -1245,6 +1292,7 @@ export class MarketplaceService {
       agreed,
       WorkRequestEventType.changes_accepted,
       'Changes accepted — pending payment',
+      displayedRevision,
     );
     return {
       workRequest: WorkRequestResponseDto.fromEntity(
@@ -1264,6 +1312,10 @@ export class MarketplaceService {
     dto: WorkRequestCommentDto,
   ): Promise<WorkRequestResponseDto> {
     const request = await this.requireSender(userId, id);
+    const displayedRevision = requireDisplayedRevision(
+      request,
+      dto.expectedRevision,
+    );
     if (request.status !== WorkRequestStatus.changes_requested) {
       throw new ForbiddenException('No proposed changes to decline');
     }
@@ -1282,9 +1334,11 @@ export class MarketplaceService {
 
     const updated = await this.marketplace.updateWorkRequest({
       id: request.id,
+      expectedRevision: displayedRevision,
       from: request.status,
       to: WorkRequestStatus.changes_declined,
       actorSide: 'sender',
+      actorId: userId,
       event: {
         type: WorkRequestEventType.changes_declined,
         actorId: userId,
@@ -1308,8 +1362,10 @@ export class MarketplaceService {
   async cancelWorkRequestChanges(
     userId: string,
     id: string,
+    dto: WorkRequestActionDto = {},
   ): Promise<WorkRequestResponseDto> {
     const request = await this.requireRecipient(userId, id);
+    assertExpectedRevision(request, dto.expectedRevision);
     if (request.status !== WorkRequestStatus.changes_requested) {
       throw new ForbiddenException('No outstanding change request to withdraw');
     }
@@ -1336,9 +1392,11 @@ export class MarketplaceService {
 
     const updated = await this.marketplace.updateWorkRequest({
       id: request.id,
+      expectedRevision: dto.expectedRevision ?? request.revision,
       from: request.status,
       to: restoreTo,
       actorSide: 'recipient',
+      actorId: userId,
       event: {
         type: WorkRequestEventType.changes_cancelled,
         actorId: userId,
@@ -1360,6 +1418,7 @@ export class MarketplaceService {
     dto: WorkRequestCommentDto,
   ): Promise<WorkRequestResponseDto> {
     const request = await this.requirePartyWorkRequest(userId, id);
+    assertExpectedRevision(request, dto.expectedRevision);
     if (!this.isOpen(request)) {
       throw new ForbiddenException('Request is no longer open');
     }
@@ -1382,17 +1441,19 @@ export class MarketplaceService {
     assertWorkRequestTransition(request.status, WorkRequestStatus.rejected);
     const updated = await this.marketplace.updateWorkRequest({
       id: request.id,
+      expectedRevision: dto.expectedRevision ?? request.revision,
       from: request.status,
       to: WorkRequestStatus.rejected,
       actorSide: 'recipient',
+      actorId: userId,
       event: {
         type: WorkRequestEventType.rejected,
         actorId: userId,
         note: dto.comment?.trim() ?? '',
       },
       data: { rejectionComment: dto.comment?.trim() ?? '' },
+      applicationStatus: JobApplicationStatus.rejected,
     });
-    await this.syncApplicationStatus(request, JobApplicationStatus.rejected);
     await this.notifyWorkRequestEvent({
       recipientId: request.senderUserId,
       actorId: userId,
@@ -1409,6 +1470,7 @@ export class MarketplaceService {
     dto: WorkRequestCommentDto,
   ): Promise<WorkRequestResponseDto> {
     const request = await this.requirePartyWorkRequest(userId, id);
+    assertExpectedRevision(request, dto.expectedRevision);
     const isSender = request.senderUserId === userId;
     const cancelable =
       this.isOpen(request) ||
@@ -1462,16 +1524,18 @@ export class MarketplaceService {
 
     const updated = await this.marketplace.updateWorkRequest({
       id: request.id,
+      expectedRevision: dto.expectedRevision ?? request.revision,
       from: request.status,
       to: WorkRequestStatus.withdrawn,
       actorSide: 'sender',
+      actorId: userId,
       event: {
         type: WorkRequestEventType.withdrawn,
         actorId: userId,
         note,
       },
+      applicationStatus: JobApplicationStatus.withdrawn,
     });
-    await this.syncApplicationStatus(request, JobApplicationStatus.withdrawn);
     return WorkRequestResponseDto.fromEntity(updated, userId);
   }
 
@@ -1519,6 +1583,7 @@ export class MarketplaceService {
         mediaAssetId: asset.id,
         uploadedByUserId: userId,
         originalFileName,
+        maxAttachments: MAX_WORK_REQUEST_ATTACHMENTS,
       });
       return WorkRequestAttachmentResponseDto.fromEntity(created);
     } catch (err: unknown) {
@@ -1560,7 +1625,11 @@ export class MarketplaceService {
     if (attachment.uploadedByUserId !== userId) {
       throw new ForbiddenException('Only the uploader can remove this file');
     }
-    await this.marketplace.softDeleteWorkRequestAttachment(attachmentId);
+    await this.marketplace.softDeleteWorkRequestAttachment({
+      workRequestId: id,
+      attachmentId,
+      actorId: userId,
+    });
   }
 
   async getWorkRequestAttachmentUrl(
@@ -1635,6 +1704,7 @@ export class MarketplaceService {
     agreedTerms: WorkRequestTerms,
     eventType: WorkRequestEventType,
     note: string,
+    displayedRevision: number,
   ) {
     if (request.workEngagementId) {
       throw new ConflictException('This request already has an engagement');
@@ -1651,6 +1721,8 @@ export class MarketplaceService {
       eventType,
       engagementSource: ENGAGEMENT_SOURCE_BY_REQUEST_SOURCE[request.source],
       expectedStatus: request.status,
+      expectedRevision: displayedRevision,
+      requireSelectedApplication: request.source === WorkRequestSource.job_posting,
       note,
     });
   }
@@ -1694,17 +1766,26 @@ export class MarketplaceService {
       throw new ForbiddenException('You do not own this listing');
     }
 
-    return this.marketplace.createWorkRequest({
-      source: WorkRequestSource.job_posting,
-      senderUserId: application.applicantId,
-      recipientUserId: listing.posterId,
-      clientUserId: listing.posterId,
-      providerUserId: application.applicantId,
-      jobListingId: listing.id,
-      jobApplicationId: application.id,
-      title: listing.title,
-      terms: this.listingTerms(listing, application.coverLetter),
-    });
+    try {
+      return await this.marketplace.createWorkRequest({
+        source: WorkRequestSource.job_posting,
+        senderUserId: application.applicantId,
+        recipientUserId: listing.posterId,
+        clientUserId: listing.posterId,
+        providerUserId: application.applicantId,
+        jobListingId: listing.id,
+        jobApplicationId: application.id,
+        title: listing.title,
+        terms: this.listingTerms(listing, application.coverLetter),
+      });
+    } catch (err: unknown) {
+      // A concurrent selection created it first; continue with that row.
+      if (!isUniqueViolation(err)) throw err;
+      const created =
+        await this.marketplace.findWorkRequestByApplicationId(applicationId);
+      if (!created) throw workRequestChanged();
+      return created;
+    }
   }
 
   /**
@@ -1797,24 +1878,6 @@ export class MarketplaceService {
       viewerHasApplication: application !== null,
       staffHiddenAt: listing.staffHiddenAt,
     });
-  }
-
-  private async syncApplicationStatus(
-    request: WorkRequestWithRelations,
-    status: JobApplicationStatus,
-  ): Promise<void> {
-    if (!request.jobApplicationId || !request.jobApplication) return;
-    // A selected (accepted) applicant who never reached an engagement is
-    // still unresolved, so reject/withdraw must release it too.
-    const unresolved =
-      OPEN_APPLICATION_STATUSES.includes(request.jobApplication.status) ||
-      (request.jobApplication.status === JobApplicationStatus.accepted &&
-        !request.workEngagementId);
-    if (!unresolved) return;
-    await this.marketplace.updateApplicationStatus(
-      request.jobApplicationId,
-      status,
-    );
   }
 
   private serviceTerms(
@@ -2013,6 +2076,29 @@ export class MarketplaceService {
     }
     return request;
   }
+}
+
+/** A client that sends the revision it rendered is refused when it is stale. */
+function assertExpectedRevision(
+  request: WorkRequestWithRelations,
+  expected: number | undefined,
+): void {
+  if (expected !== undefined && expected !== request.revision) {
+    throw workRequestChanged();
+  }
+}
+
+/**
+ * Accepting or declining terms needs the revision the client acknowledged.
+ * The caller's value is used as-is; the server never substitutes a newer one.
+ */
+function requireDisplayedRevision(
+  request: WorkRequestWithRelations,
+  expected: number | undefined,
+): number {
+  if (expected === undefined) throw appUpdateRequired();
+  assertExpectedRevision(request, expected);
+  return expected;
 }
 
 function numberOrNull(value: unknown): number | null {

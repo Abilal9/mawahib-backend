@@ -465,7 +465,15 @@ export class CreateDirectWorkRequestDto {
   deadlineLabel?: string;
 }
 
-export class RequestWorkChangesDto {
+/** Optional for current clients; a stale value is refused with WORK_REQUEST_CHANGED. */
+export class WorkRequestActionDto {
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  expectedRevision?: number;
+}
+
+export class RequestWorkChangesDto extends WorkRequestActionDto {
   @IsDefined()
   @IsObject()
   @ValidateNested()
@@ -478,7 +486,7 @@ export class RequestWorkChangesDto {
   comment?: string;
 }
 
-export class WorkRequestCommentDto {
+export class WorkRequestCommentDto extends WorkRequestActionDto {
   @IsOptional()
   @IsString()
   @MaxLength(2000)

@@ -191,18 +191,22 @@ suite('user blocks on a disposable database', () => {
     await blocks.block(low, high);
     const declined = await marketplace.updateWorkRequest({
       id: request.id,
+      expectedRevision: request.revision,
       from: WorkRequestStatus.pending,
       to: WorkRequestStatus.rejected,
       actorSide: 'recipient',
+      actorId: high,
       event: { type: 'rejected', actorId: high, note: 'Exit' },
     });
     expect(declined.status).toBe(WorkRequestStatus.rejected);
     await expect(
       marketplace.updateWorkRequest({
         id: request.id,
+        expectedRevision: declined.revision,
         from: WorkRequestStatus.rejected,
         to: WorkRequestStatus.changes_requested,
         actorSide: 'recipient',
+        actorId: high,
         event: { type: 'changes_requested', actorId: high },
         data: { proposedTerms: terms, proposedByUserId: high },
       }),

@@ -475,6 +475,8 @@ export class WorkRequestResponseDto {
   proposedByUserId!: string | null;
   proposalComment!: string;
   rejectionComment!: string;
+  /** Echo as `expectedRevision` so a stale action is refused. */
+  revision!: number;
   sender!: WorkRequestPartyDto;
   recipient!: WorkRequestPartyDto;
   /** Viewer-relative helpers so the Jobs inbox does not recompute roles */
@@ -533,6 +535,7 @@ export class WorkRequestResponseDto {
     dto.proposedByUserId = entity.proposedByUserId;
     dto.proposalComment = entity.proposalComment;
     dto.rejectionComment = entity.rejectionComment;
+    dto.revision = entity.revision ?? 0;
     dto.sender = toWorkRequestParty(entity.sender);
     dto.recipient = toWorkRequestParty(entity.recipient);
 

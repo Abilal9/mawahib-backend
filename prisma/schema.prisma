@@ -1074,6 +1074,8 @@ model WorkRequest {
   proposedByUserId      String?           @map("proposed_by_user_id") @db.Uuid
   proposalComment       String            @default("") @map("proposal_comment")
   rejectionComment      String            @default("") @map("rejection_comment")
+  /// Bumped by a database trigger when status, terms, proposal, engagement, title, or deletion change.
+  revision              Int               @default(0)
   senderLastViewedAt    DateTime?         @map("sender_last_viewed_at")
   recipientLastViewedAt DateTime?         @map("recipient_last_viewed_at")
   deletedAt             DateTime?         @map("deleted_at")

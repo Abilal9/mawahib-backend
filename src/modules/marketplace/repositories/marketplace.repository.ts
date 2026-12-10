@@ -168,6 +168,48 @@ export interface WorkRequestEventInput {
   payload?: Prisma.InputJsonValue;
 }
 
+/** A negotiation step decided against one read of the request. */
+export interface WorkRequestStep {
+  from: WorkRequestStatus;
+  to: WorkRequestStatus;
+  /** The acting party; the locked row must still name `actorId` on this side. */
+  actorSide: 'sender' | 'recipient';
+  actorId: string;
+  event: WorkRequestEventInput;
+  data?: {
+    /** Set to clear the active proposal after a decline (history lives on events). */
+    proposedTerms?: WorkRequestTerms | null;
+    agreedTerms?: WorkRequestTerms;
+    proposedByUserId?: string | null;
+    proposalComment?: string;
+    rejectionComment?: string;
+  };
+}
+
+export interface WorkRequestTransitionInput extends WorkRequestStep {
+  id: string;
+  /** Revision the caller decided against. */
+  expectedRevision: number;
+  /** Linked application status written in the same commit while it is unresolved. */
+  applicationStatus?: JobApplicationStatus;
+}
+
+export interface ApplicationStatusChange {
+  id: string;
+  status: JobApplicationStatus;
+  actorId: string;
+  /** Application status the caller decided against. */
+  expectedStatus: JobApplicationStatus;
+  /** Listing-owner review: the listing must stay reviewable for this poster. */
+  reviewer: boolean;
+  workRequest?: {
+    id: string;
+    expectedRevision: number;
+    /** Omitted when the request was already closed and stays as it is. */
+    step?: WorkRequestStep;
+  };
+}
+
 export interface ListWorkRequestsFilter {
   userId: string;
   direction: 'sent' | 'received';
@@ -270,9 +312,13 @@ export interface MarketplaceRepository {
   listApplicationsForApplicant(
     applicantId: string,
   ): Promise<JobApplicationWithRelations[]>;
+  /**
+   * One commit for the application and, when given, its linked work request.
+   * Locks listing (reviewer actions), request, then application, and refuses
+   * with WORK_REQUEST_CHANGED when either moved since the caller read them.
+   */
   updateApplicationStatus(
-    id: string,
-    status: JobApplicationStatus,
+    input: ApplicationStatusChange,
   ): Promise<JobApplicationWithRelations>;
 
   findEngagementById(id: string): Promise<WorkEngagementWithRelations | null>;
@@ -326,22 +372,13 @@ export interface MarketplaceRepository {
     id: string,
     side: 'sender' | 'recipient',
   ): Promise<WorkRequestWithRelations>;
-  /** Status change + timeline event + optional negotiation fields, in one write. */
-  updateWorkRequest(input: {
-    id: string;
-    from: WorkRequestStatus;
-    to: WorkRequestStatus;
-    actorSide: 'sender' | 'recipient';
-    event: WorkRequestEventInput;
-    data?: {
-      /** Set to clear the active proposal after a decline (history lives on events). */
-      proposedTerms?: WorkRequestTerms | null;
-      agreedTerms?: WorkRequestTerms;
-      proposedByUserId?: string | null;
-      proposalComment?: string;
-      rejectionComment?: string;
-    };
-  }): Promise<WorkRequestWithRelations>;
+  /**
+   * Status change + timeline event + optional negotiation fields + linked
+   * application sync, in one transaction against the locked row.
+   */
+  updateWorkRequest(
+    input: WorkRequestTransitionInput,
+  ): Promise<WorkRequestWithRelations>;
   /**
    * Accept: work request → pending_payment, engagement created at
    * pending_payment, linked application synced to accepted.
@@ -354,6 +391,10 @@ export interface MarketplaceRepository {
     engagementSource: WorkEngagementSource;
     /** Status the caller decided against. The locked row must still match. */
     expectedStatus: WorkRequestStatus;
+    /** Revision the caller decided against. The locked row must still match. */
+    expectedRevision: number;
+    /** Job postings: the locked application must still be selected. */
+    requireSelectedApplication: boolean;
     note?: string;
   }): Promise<{
     workRequest: WorkRequestWithRelations;
@@ -372,11 +413,17 @@ export interface MarketplaceRepository {
     jobApplicationId?: string | null;
     jobApplicationStatus?: JobApplicationStatus | null;
   }): Promise<WorkRequestWithRelations>;
-  /** Closing a listing rejects every still-open work request on it. */
+  /**
+   * Closes, archives, or deletes the listing and rejects every still-open
+   * work request on it in one commit. The locked listing must still have
+   * `expectedStatus` and belong to the actor.
+   */
   rejectOpenWorkRequestsForListing(input: {
     listingId: string;
     actorId: string;
     note: string;
+    expectedStatus: JobListingStatus;
+    listing: { status: JobListingStatus } | { deleted: true };
   }): Promise<number>;
 
   findEngagementReview(
@@ -402,12 +449,17 @@ export interface MarketplaceRepository {
     page: { take: number; skip: number },
   ): Promise<{ items: UserReviewWithRelations[]; total: number }>;
 
+  /**
+   * Rechecks party, mutability, asset ownership, and the cap under the
+   * engagement, request, and asset locks before inserting.
+   */
   createWorkRequestAttachment(input: {
     id: string;
     workRequestId: string;
     mediaAssetId: string;
     uploadedByUserId: string;
     originalFileName: string;
+    maxAttachments: number;
   }): Promise<WorkRequestAttachmentWithMedia>;
   listWorkRequestAttachments(
     workRequestId: string,
@@ -416,7 +468,12 @@ export interface MarketplaceRepository {
     workRequestId: string,
     attachmentId: string,
   ): Promise<WorkRequestAttachmentWithMedia | null>;
-  softDeleteWorkRequestAttachment(attachmentId: string): Promise<void>;
+  /** Rechecks party, mutability, and uploader under the same locks as create. */
+  softDeleteWorkRequestAttachment(input: {
+    workRequestId: string;
+    attachmentId: string;
+    actorId: string;
+  }): Promise<void>;
 
   findListingSaveTarget(id: string): Promise<{
     id: string;

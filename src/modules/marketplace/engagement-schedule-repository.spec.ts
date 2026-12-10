@@ -106,6 +106,9 @@ describe('engagement schedule writes', () => {
       providerUserId: 'provider',
       title: 'Studio shoot',
       senderUserId: 'client',
+      recipientUserId: 'provider',
+      source: 'service_request',
+      revision: 0,
     });
 
     await repo.acceptWorkRequestTransactional({
@@ -115,6 +118,8 @@ describe('engagement schedule writes', () => {
       eventType: WorkRequestEventType.accepted,
       engagementSource: WorkEngagementSource.service_request,
       expectedStatus: WorkRequestStatus.pending,
+      expectedRevision: 0,
+      requireSelectedApplication: false,
     });
 
     expect(JSON.stringify(agreed)).toBe(before);
@@ -145,6 +150,9 @@ describe('engagement schedule writes', () => {
       providerUserId: 'provider',
       title: 'Studio shoot',
       senderUserId: 'client',
+      recipientUserId: 'provider',
+      source: 'service_request',
+      revision: 0,
     });
     const accept = (deadline: WorkRequestTerms['deadline']) =>
       repo.acceptWorkRequestTransactional({
@@ -154,6 +162,8 @@ describe('engagement schedule writes', () => {
         eventType: WorkRequestEventType.accepted,
         engagementSource: WorkEngagementSource.direct,
         expectedStatus: WorkRequestStatus.pending,
+        expectedRevision: 0,
+        requireSelectedApplication: false,
       });
 
     await accept({
@@ -187,6 +197,9 @@ describe('engagement schedule writes', () => {
       providerUserId: 'provider',
       title: 'Studio shoot',
       senderUserId: 'client',
+      recipientUserId: 'provider',
+      source: 'service_request',
+      revision: 0,
     });
     tx.workEngagement.create.mockRejectedValueOnce(new Error('schedule insert failed'));
 
@@ -198,6 +211,8 @@ describe('engagement schedule writes', () => {
         eventType: WorkRequestEventType.accepted,
         engagementSource: WorkEngagementSource.service_request,
         expectedStatus: WorkRequestStatus.pending,
+        expectedRevision: 0,
+        requireSelectedApplication: false,
       }),
     ).rejects.toThrow('schedule insert failed');
     expect(tx.workRequest.updateMany).not.toHaveBeenCalled();

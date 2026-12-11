@@ -237,6 +237,7 @@ describe('MessagingService', () => {
     findSystemMessageByEvent: jest.fn(),
     createMessage: jest.fn(),
     updateConversationPreview: jest.fn(),
+    repairMessageEffects: jest.fn(),
     findConversationByConnectionId: jest.fn(),
     findConversationByEngagementId: jest.fn(),
     createConversation: jest.fn(),
@@ -626,31 +627,29 @@ describe('MessagingService', () => {
         },
       };
       messaging.createMessage.mockResolvedValue(created);
-      messaging.countUserMessages.mockResolvedValue(1);
 
       const result = await service.sendMessage('u1', 'c1', { body: 'hello' });
       expect(result.body).toBe('hello');
       expect(result.receiptStatus).toBe('sent');
-      expect(notifications.createNotification).toHaveBeenCalledWith(
+      expect(messaging.createMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ body: 'hello', senderId: 'u1' }),
+        null,
         expect.objectContaining({
-          recipientId: 'u2',
-          actorId: 'u1',
-          title: 'Alice',
-          body: 'started a conversation with you',
+          preview: 'hello',
+          conversationStarted: expect.objectContaining({
+            recipientId: 'u2',
+            title: 'Alice',
+            body: 'started a conversation with you',
+            payload: expect.objectContaining({
+              params: expect.objectContaining({
+                event: 'conversation_started',
+              }),
+            }),
+          }),
         }),
       );
-      const notifCalls = notifications.createNotification.mock.calls as Array<
-        [
-          {
-            body: string;
-            payload: { params: { event: string } };
-          },
-        ]
-      >;
-      expect(notifCalls[0]).toBeDefined();
-      const notifArg = notifCalls[0][0];
-      expect(notifArg.body).not.toContain('hello');
-      expect(notifArg.payload.params.event).toBe('conversation_started');
+      expect(notifications.createNotification).not.toHaveBeenCalled();
+      expect(messaging.updateConversationPreview).not.toHaveBeenCalled();
     });
 
     it('does not create in-app notifications for subsequent messages', async () => {
@@ -673,10 +672,13 @@ describe('MessagingService', () => {
           profile: null,
         },
       });
-      messaging.countUserMessages.mockResolvedValue(2);
-
       await service.sendMessage('u1', 'c1', { body: 'follow up' });
       expect(notifications.createNotification).not.toHaveBeenCalled();
+      expect(messaging.createMessage).toHaveBeenCalledWith(
+        expect.anything(),
+        null,
+        expect.objectContaining({ preview: 'follow up' }),
+      );
     });
 
     it('does not create message notifications for work chat messages', async () => {
@@ -703,8 +705,15 @@ describe('MessagingService', () => {
       });
 
       await service.sendMessage('u1', 'c1', { body: 'hello work' });
-      expect(messaging.countUserMessages).not.toHaveBeenCalled();
       expect(notifications.createNotification).not.toHaveBeenCalled();
+      expect(messaging.createMessage).toHaveBeenCalledWith(
+        expect.anything(),
+        null,
+        expect.objectContaining({
+          preview: 'hello work',
+          conversationStarted: undefined,
+        }),
+      );
     });
 
     it('rejects oversized message bodies', async () => {
@@ -970,6 +979,38 @@ describe('MessagingService', () => {
       expect(messaging.createMessage).not.toHaveBeenCalled();
     });
 
+    it('repairs preview from the persisted body when the retry body differs', async () => {
+      messaging.findConversationById.mockResolvedValue(baseConversation());
+      const existing = {
+        id: 'm-existing',
+        conversationId: 'c1',
+        senderId: 'u1',
+        kind: MessageKind.user,
+        body: 'Original text',
+        clientMessageId: 'cid-1',
+        systemPayload: null,
+        createdAt: new Date(),
+        attachments: [],
+        sender: null,
+      };
+      messaging.findMessageByClientId.mockResolvedValue(existing);
+
+      const result = await service.sendMessage('u1', 'c1', {
+        body: 'Different retry body',
+        clientMessageId: 'cid-1',
+      });
+
+      expect(result.id).toBe('m-existing');
+      expect(result.body).toBe('Original text');
+      expect(messaging.createMessage).not.toHaveBeenCalled();
+      expect(messaging.repairMessageEffects).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: existing,
+          preview: 'Original text',
+        }),
+      );
+    });
+
     it('rejects a clientMessageId that belongs to the other participant', async () => {
       messaging.findConversationById.mockResolvedValue(baseConversation());
       messaging.findMessageByClientId.mockResolvedValue({
@@ -1042,6 +1083,7 @@ describe('MessagingService', () => {
           mediaAssetIds: ['media-1'],
         }),
         null,
+        expect.objectContaining({ preview: '[attachment]' }),
       );
     });
 

@@ -1,5 +1,10 @@
 import { Injectable } from '@nestjs/common';
-import { ConversationType, MessageKind, Prisma } from '@prisma/client';
+import {
+  ConversationType,
+  MessageKind,
+  NotificationType,
+  Prisma,
+} from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { assertAssetAttachable } from '../../account-deletion/asset-attachment';
 import { assertPairOpen } from '../../user-blocks/pair-block';
@@ -12,10 +17,13 @@ import {
   CreateMessageInput,
   ListConversationImagesCursor,
   ListMessagesCursor,
+  MessageCreateEffects,
   MessagingRepository,
   MessageWithAttachments,
   WorkEngagementForChat,
 } from './messaging.repository';
+import { insertNotificationOnce } from '../../notifications/repositories/notification-insert';
+import { lockUsersThenPair, pairBlocked } from '../../user-blocks/pair-block';
 import type { Connection, ConversationParticipant } from '@prisma/client';
 
 const conversationInclude = {
@@ -360,7 +368,9 @@ export class PrismaMessagingRepository implements MessagingRepository {
                 rating: review.rating,
                 body: review.body,
                 createdAt: new Date(review.createdAt),
-                staffHiddenAt: review.staffHiddenAt ? new Date(review.staffHiddenAt) : null,
+                staffHiddenAt: review.staffHiddenAt
+                  ? new Date(review.staffHiddenAt)
+                  : null,
               })),
               workRequest: row.work_request_id
                 ? { id: row.work_request_id }
@@ -504,6 +514,7 @@ export class PrismaMessagingRepository implements MessagingRepository {
   async createMessage(
     input: CreateMessageInput,
     outbox?: { id: string } | null,
+    effects?: MessageCreateEffects | null,
   ): Promise<MessageWithAttachments> {
     const mediaAssetIds = input.mediaAssetIds ?? [];
     const write = async (tx: Prisma.TransactionClient | PrismaService) => {
@@ -543,6 +554,34 @@ export class PrismaMessagingRepository implements MessagingRepository {
           },
         });
       }
+      if (effects) {
+        await this.applyPreview(
+          tx,
+          input.conversationId,
+          effects.preview,
+          message,
+        );
+        if (effects.conversationStarted) {
+          const userCount = await tx.message.count({
+            where: {
+              conversationId: input.conversationId,
+              kind: MessageKind.user,
+            },
+          });
+          if (userCount === 1) {
+            await insertNotificationOnce(tx, {
+              id: randomUUID(),
+              recipientId: effects.conversationStarted.recipientId,
+              actorId: input.senderId,
+              type: NotificationType.message_received,
+              title: effects.conversationStarted.title,
+              body: effects.conversationStarted.body,
+              payload: effects.conversationStarted.payload,
+              dedupeKey: `conversation_started:${input.conversationId}`,
+            });
+          }
+        }
+      }
       return message;
     };
     const conversation = await this.prisma.conversation.findUnique({
@@ -553,19 +592,141 @@ export class PrismaMessagingRepository implements MessagingRepository {
       conversation?.type === ConversationType.connection &&
       input.kind === MessageKind.user &&
       Boolean(input.senderId);
-    if (!social && !outbox && !mediaAssetIds.length) return write(this.prisma);
-    return this.prisma.$transaction(async (tx) => {
-      if (social && input.senderId) {
-        const participants = await tx.conversationParticipant.findMany({
-          where: { conversationId: input.conversationId },
-          select: { userId: true },
+    const needsTx =
+      Boolean(effects) || social || Boolean(outbox) || mediaAssetIds.length > 0;
+    if (!needsTx) return write(this.prisma);
+    return this.prisma.$transaction(
+      async (tx) => {
+        if (social && input.senderId) {
+          const participants = await tx.conversationParticipant.findMany({
+            where: { conversationId: input.conversationId },
+            select: { userId: true },
+          });
+          const peer = participants.find(
+            (row) => row.userId !== input.senderId,
+          );
+          if (peer) await assertPairOpen(tx, input.senderId, peer.userId);
+        }
+        if (mediaAssetIds.length > 0)
+          await assertAssetAttachable(tx, mediaAssetIds);
+        return write(tx);
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+  }
+
+  private async applyPreview(
+    tx: Prisma.TransactionClient | PrismaService,
+    conversationId: string,
+    preview: string,
+    message: { sequence: number; createdAt: Date },
+  ): Promise<void> {
+    const text = preview.slice(0, 280);
+    await tx.$executeRaw`
+      UPDATE conversations
+      SET
+        last_message_preview = ${text},
+        last_message_at = GREATEST(
+          COALESCE(last_message_at, ${message.createdAt}),
+          ${message.createdAt}
+        )
+      WHERE id = ${conversationId}::uuid
+        AND last_message_sequence = ${message.sequence}
+    `;
+  }
+
+  async repairMessageEffects(input: {
+    conversationId: string;
+    conversationType: ConversationType;
+    senderId: string;
+    peerId: string | null;
+    message: MessageWithAttachments;
+    preview: string;
+    conversationStarted?: MessageCreateEffects['conversationStarted'];
+  }): Promise<void> {
+    const { conversationId, message } = input;
+    await this.prisma.$transaction(
+      async (tx) => {
+        if (
+          input.conversationType === ConversationType.connection &&
+          input.peerId
+        ) {
+          await lockUsersThenPair(tx, input.senderId, input.peerId);
+          if (await pairBlocked(tx, input.senderId, input.peerId)) return;
+        }
+
+        const text = input.preview.slice(0, 280);
+        await tx.$executeRaw`
+          UPDATE conversations
+          SET
+            last_message_preview = ${text},
+            last_message_at = GREATEST(
+              COALESCE(last_message_at, ${message.createdAt}),
+              ${message.createdAt}
+            )
+          WHERE id = ${conversationId}::uuid
+            AND last_message_sequence = ${message.sequence}
+            AND (
+              last_message_at IS NULL
+              OR last_message_at < ${message.createdAt}
+            )
+        `;
+
+        if (
+          input.conversationType !== ConversationType.connection ||
+          !input.conversationStarted ||
+          !input.peerId
+        ) {
+          return;
+        }
+
+        const first = await tx.message.findFirst({
+          where: { conversationId, kind: MessageKind.user },
+          orderBy: { sequence: 'asc' },
+          select: { id: true },
         });
-        const peer = participants.find((row) => row.userId !== input.senderId);
-        if (peer) await assertPairOpen(tx, input.senderId, peer.userId);
-      }
-      if (mediaAssetIds.length > 0) await assertAssetAttachable(tx, mediaAssetIds);
-      return write(tx);
-    });
+        if (!first || first.id !== message.id) return;
+
+        const already = await tx.notification.findFirst({
+          where: {
+            recipientId: input.conversationStarted.recipientId,
+            OR: [
+              { dedupeKey: `conversation_started:${conversationId}` },
+              {
+                AND: [
+                  {
+                    payload: {
+                      path: ['params', 'event'],
+                      equals: 'conversation_started',
+                    },
+                  },
+                  {
+                    payload: {
+                      path: ['params', 'conversationId'],
+                      equals: conversationId,
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          select: { id: true },
+        });
+        if (already) return;
+
+        await insertNotificationOnce(tx, {
+          id: randomUUID(),
+          recipientId: input.conversationStarted.recipientId,
+          actorId: input.senderId,
+          type: NotificationType.message_received,
+          title: input.conversationStarted.title,
+          body: input.conversationStarted.body,
+          payload: input.conversationStarted.payload,
+          dedupeKey: `conversation_started:${conversationId}`,
+        });
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   async updateConversationPreview(
@@ -631,7 +792,9 @@ export class PrismaMessagingRepository implements MessagingRepository {
     const ids = Prisma.join(
       conversationIds.map((id) => Prisma.sql`CAST(${id} AS uuid)`),
     );
-    const rows = await this.prisma.$queryRaw<Array<{ conversation_id: string }>>`
+    const rows = await this.prisma.$queryRaw<
+      Array<{ conversation_id: string }>
+    >`
       SELECT DISTINCT m.conversation_id
       FROM messages m
       INNER JOIN conversation_participants cp
@@ -805,15 +968,15 @@ export class PrismaMessagingRepository implements MessagingRepository {
         detail: true,
         workRequest: { select: { id: true } },
         reviews: {
-        select: {
-          id: true,
-          reviewerId: true,
-          rating: true,
-          body: true,
-          createdAt: true,
-          staffHiddenAt: true,
+          select: {
+            id: true,
+            reviewerId: true,
+            rating: true,
+            body: true,
+            createdAt: true,
+            staffHiddenAt: true,
+          },
         },
-      },
       },
     });
   }

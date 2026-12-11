@@ -47,6 +47,17 @@ export interface CreateConversationInput {
   participantUserIds: [string, string];
 }
 
+/** Side effects that commit with the message so a lost response cannot leave them missing. */
+export type MessageCreateEffects = {
+  preview: string;
+  conversationStarted?: {
+    recipientId: string;
+    title: string;
+    body: string;
+    payload: Prisma.InputJsonValue;
+  };
+};
+
 export interface CreateMessageInput {
   id: string;
   conversationId: string;
@@ -127,7 +138,24 @@ export interface MessagingRepository {
   createMessage(
     input: CreateMessageInput,
     outbox?: { id: string } | null,
+    effects?: MessageCreateEffects | null,
   ): Promise<MessageWithAttachments>;
+  /**
+   * Repair preview and first-conversation notice for a message that was saved
+   * before those effects committed with the insert. No-op when a newer message
+   * owns the preview or the pair is blocked.
+   */
+  repairMessageEffects(
+    input: {
+      conversationId: string;
+      conversationType: ConversationType;
+      senderId: string;
+      peerId: string | null;
+      message: MessageWithAttachments;
+      preview: string;
+      conversationStarted?: MessageCreateEffects['conversationStarted'];
+    },
+  ): Promise<void>;
   updateConversationPreview(
     conversationId: string,
     preview: string,

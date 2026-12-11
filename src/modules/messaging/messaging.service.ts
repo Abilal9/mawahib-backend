@@ -587,6 +587,7 @@ export class MessagingService {
           );
         }
         await this.repairPushIntent(userId, conversationId, existing);
+        await this.repairMessageEffects(userId, conversation, existing);
         return this.toMessageDtoForViewer(existing, userId, conversation);
       }
     }
@@ -603,7 +604,35 @@ export class MessagingService {
       }
     }
 
+    const peerId =
+      conversation.participants.find((p) => p.userId !== userId)?.userId ??
+      null;
+    const senderName =
+      conversation.participants.find((p) => p.userId === userId)?.user
+        ?.displayName ?? 'Someone';
+    const preview = body || '[attachment]';
+    const effects = {
+      preview,
+      conversationStarted:
+        conversation.type === ConversationType.connection && peerId
+          ? {
+              recipientId: peerId,
+              title: senderName,
+              body: 'started a conversation with you',
+              payload: {
+                screen: 'conversation',
+                params: {
+                  conversationId,
+                  event: 'conversation_started',
+                },
+              },
+            }
+          : undefined,
+    };
+
     try {
+      // Preview and the first-conversation notice commit with the message so a
+      // lost response cannot leave the row saved without them.
       const message = await this.messaging.createMessage(
         {
           id: randomUUID(),
@@ -615,47 +644,8 @@ export class MessagingService {
           mediaAssetIds,
         },
         pushNotificationsEnabled() ? { id: randomUUID() } : null,
+        effects,
       );
-      await this.messaging.updateConversationPreview(
-        conversationId,
-        body || '[attachment]',
-        message.createdAt,
-      );
-
-      // In-app Notifications announce NEW conversations only — not every message.
-      // Work chats notify on in_progress creation; connection chats notify on
-      // the first user message. Unread badges / inbox order handle the rest.
-      // Background push for later messages stays with the later push work.
-      if (conversation.type === ConversationType.connection) {
-        const peerId = conversation.participants.find(
-          (p) => p.userId !== userId,
-        )?.userId;
-        if (peerId) {
-          const userMessageCount =
-            await this.messaging.countUserMessages(conversationId);
-          const isFirstMessage = userMessageCount <= 1;
-          if (isFirstMessage) {
-            const senderName =
-              conversation.participants.find((p) => p.userId === userId)?.user
-                ?.displayName ?? 'Someone';
-            await this.notifications.createNotification({
-              recipientId: peerId,
-              actorId: userId,
-              type: NotificationType.message_received,
-              social: true,
-              title: senderName,
-              body: 'started a conversation with you',
-              payload: {
-                screen: 'conversation',
-                params: {
-                  conversationId,
-                  event: 'conversation_started',
-                },
-              },
-            });
-          }
-        }
-      }
 
       return this.toMessageDtoForViewer(message, userId, conversation);
     } catch (err: unknown) {
@@ -678,11 +668,60 @@ export class MessagingService {
             );
           }
           await this.repairPushIntent(userId, conversationId, existing);
+          await this.repairMessageEffects(userId, conversation, existing);
           return this.toMessageDtoForViewer(existing, userId, conversation);
         }
       }
       throw err;
     }
+  }
+
+  private async repairMessageEffects(
+    userId: string,
+    conversation: {
+      id: string;
+      type: ConversationType;
+      participants: Array<{
+        userId: string;
+        user?: { displayName?: string | null } | null;
+      }>;
+    },
+    existing: MessageWithAttachments,
+  ): Promise<void> {
+    // Preview must come from the persisted row. A retry with a different body
+    // still returns the original message and must not rewrite its preview.
+    const preview =
+      existing.body.trim() ||
+      (existing.attachments.length > 0 ? '[attachment]' : '');
+    const peerId =
+      conversation.participants.find((p) => p.userId !== userId)?.userId ??
+      null;
+    const senderName =
+      conversation.participants.find((p) => p.userId === userId)?.user
+        ?.displayName ?? 'Someone';
+    await this.messaging.repairMessageEffects({
+      conversationId: conversation.id,
+      conversationType: conversation.type,
+      senderId: userId,
+      peerId,
+      message: existing,
+      preview: preview || '[attachment]',
+      conversationStarted:
+        conversation.type === ConversationType.connection && peerId
+          ? {
+              recipientId: peerId,
+              title: senderName,
+              body: 'started a conversation with you',
+              payload: {
+                screen: 'conversation',
+                params: {
+                  conversationId: conversation.id,
+                  event: 'conversation_started',
+                },
+              },
+            }
+          : undefined,
+    });
   }
 
   private async repairPushIntent(

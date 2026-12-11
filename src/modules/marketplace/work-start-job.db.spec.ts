@@ -58,6 +58,7 @@ function notificationRepo(prisma: PrismaClient): NotificationRepository {
           }
           throw err;
         }),
+    createUnlessPairBlocked: async () => null,
     listForUser: async () => [],
     findOwnedById: async () => null,
     markRead: async () => {
@@ -110,7 +111,6 @@ describe('work start jobs', () => {
   function buildJobs(messaging: MessagingService): WorkStartJobsService {
     const notifications = new NotificationsService(
       notificationRepo(prisma),
-      undefined,
     );
     const users = {
       findById: async (id: string) =>
@@ -127,7 +127,6 @@ describe('work start jobs', () => {
   function buildMessaging(): MessagingService {
     const notifications = new NotificationsService(
       notificationRepo(prisma),
-      undefined,
     );
 
     const messagingRepo = {

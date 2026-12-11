@@ -29,6 +29,7 @@ describe('NotificationsService', () => {
   let service: NotificationsService;
   const notifications = {
     create: jest.fn(),
+    createUnlessPairBlocked: jest.fn(),
     listForUser: jest.fn(),
     findOwnedById: jest.fn(),
     markRead: jest.fn(),
@@ -52,7 +53,7 @@ describe('NotificationsService', () => {
       id: 'n1',
       recipientId: 'u1',
       actorId: 'u2',
-      type: NotificationType.connection_request,
+      type: NotificationType.system,
       title: 'New request',
       body: 'Hi',
       payload: {},
@@ -70,20 +71,29 @@ describe('NotificationsService', () => {
     const result = await service.createNotification({
       recipientId: 'u1',
       actorId: 'u2',
-      type: NotificationType.connection_request,
+      type: NotificationType.system,
       title: 'New request',
       body: 'Hi',
     });
 
     expect(result.id).toBe('n1');
-    expect(result.type).toBe(NotificationType.connection_request);
+    expect(result.type).toBe(NotificationType.system);
     expect(notifications.create).toHaveBeenCalled();
   });
 
   it('returns the next page from the last row shown, not the lookahead row', async () => {
-    const older = row('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', '2026-11-08T00:00:01.000Z');
-    const middle = row('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', '2026-11-08T00:00:02.000Z');
-    const newest = row('cccccccc-cccc-4ccc-8ccc-cccccccccccc', '2026-11-08T00:00:02.000Z');
+    const older = row(
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      '2026-11-08T00:00:01.000Z',
+    );
+    const middle = row(
+      'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      '2026-11-08T00:00:02.000Z',
+    );
+    const newest = row(
+      'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      '2026-11-08T00:00:02.000Z',
+    );
     notifications.listForUser.mockResolvedValue([newest, middle, older]);
     const page = await service.listForUser('u1', { take: 2 });
     expect(page.items.map((item) => item.id)).toEqual([newest.id, middle.id]);
@@ -93,7 +103,9 @@ describe('NotificationsService', () => {
       types: null,
     });
     const token = page.nextCursor ?? '';
-    const decoded = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as { id: string };
+    const decoded = JSON.parse(
+      Buffer.from(token, 'base64url').toString('utf8'),
+    ) as { id: string };
     expect(decoded.id).toBe(middle.id);
     expect(decoded.id).not.toBe(older.id);
   });
@@ -114,12 +126,20 @@ describe('NotificationsService', () => {
       ),
     ];
     notifications.listForUser.mockImplementation(
-      (_userId: string, options: { take: number; cursor: { createdAt: string; id: string } | null; types: NotificationType[] | null }) =>
-        Promise.resolve(sliceNotificationPage(stored, options)),
+      (
+        _userId: string,
+        options: {
+          take: number;
+          cursor: { createdAt: string; id: string } | null;
+          types: NotificationType[] | null;
+        },
+      ) => Promise.resolve(sliceNotificationPage(stored, options)),
     );
 
     const jobs = await service.listForUser('u1', { category: 'jobs' });
-    expect(jobs.items.map((item) => item.id)).toEqual(['22222222-2222-4222-8222-222222222222']);
+    expect(jobs.items.map((item) => item.id)).toEqual([
+      '22222222-2222-4222-8222-222222222222',
+    ]);
     expect(jobs.nextCursor).toBeNull();
     expect(notifications.listForUser).toHaveBeenCalledWith('u1', {
       take: 21,
@@ -130,9 +150,18 @@ describe('NotificationsService', () => {
     notifications.listForUser.mockClear();
     const first = await service.listForUser('u1', { take: 20 });
     expect(first.items).toHaveLength(20);
-    expect(first.items.some((item) => item.type === NotificationType.engagement_status)).toBe(false);
-    const second = await service.listForUser('u1', { take: 20, cursor: first.nextCursor ?? undefined });
-    expect(second.items.map((item) => item.id)).toEqual(['22222222-2222-4222-8222-222222222222']);
+    expect(
+      first.items.some(
+        (item) => item.type === NotificationType.engagement_status,
+      ),
+    ).toBe(false);
+    const second = await service.listForUser('u1', {
+      take: 20,
+      cursor: first.nextCursor ?? undefined,
+    });
+    expect(second.items.map((item) => item.id)).toEqual([
+      '22222222-2222-4222-8222-222222222222',
+    ]);
   });
 
   it('marks a notification as read', async () => {
@@ -198,32 +227,35 @@ describe('NotificationsService', () => {
   });
 });
 
-describe('social notification suppression', () => {
-  const notifications = { create: jest.fn() };
-  const blocks = { isBlocked: jest.fn() };
+describe('social notification pair-lock gate', () => {
+  const notifications = {
+    create: jest.fn(),
+    createUnlessPairBlocked: jest.fn(),
+  };
 
   beforeEach(() => {
     jest.resetAllMocks();
   });
 
   function service() {
-    return new NotificationsService(notifications as never, blocks as never);
+    return new NotificationsService(notifications as never);
   }
 
-  it('does not store a social notice while the pair is blocked', async () => {
-    blocks.isBlocked.mockResolvedValue(true);
+  it('does not store a social notice when the pair-locked insert sees a block', async () => {
+    notifications.createUnlessPairBlocked.mockResolvedValue(null);
     const result = await service().createNotification({
       recipientId: 'u1',
       actorId: 'u2',
       type: NotificationType.connection_request,
       title: 'Request',
     });
+    expect(notifications.createUnlessPairBlocked).toHaveBeenCalled();
     expect(notifications.create).not.toHaveBeenCalled();
     expect(result.type).toBe(NotificationType.connection_request);
+    expect(result.id).toBe('00000000-0000-0000-0000-000000000000');
   });
 
-  it('still stores a work notice and a work-chat notice', async () => {
-    blocks.isBlocked.mockResolvedValue(true);
+  it('still stores a work notice and a work-chat notice without the pair lock', async () => {
     notifications.create.mockImplementation(async (input) => ({
       ...input,
       readAt: null,
@@ -243,10 +275,11 @@ describe('social notification suppression', () => {
       title: 'Work chat',
     });
     expect(notifications.create).toHaveBeenCalledTimes(2);
+    expect(notifications.createUnlessPairBlocked).not.toHaveBeenCalled();
   });
 
-  it('suppresses a connection-chat message notice', async () => {
-    blocks.isBlocked.mockResolvedValue(true);
+  it('routes a connection-chat message notice through the pair-locked insert', async () => {
+    notifications.createUnlessPairBlocked.mockResolvedValue(null);
     await service().createNotification({
       recipientId: 'u1',
       actorId: 'u2',
@@ -254,6 +287,34 @@ describe('social notification suppression', () => {
       social: true,
       title: 'Hello',
     });
+    expect(notifications.createUnlessPairBlocked).toHaveBeenCalled();
     expect(notifications.create).not.toHaveBeenCalled();
+  });
+
+  it('treats self and missing-actor notices as non-social', () => {
+    const svc = service();
+    expect(
+      svc.isSocial({
+        recipientId: 'u1',
+        actorId: 'u1',
+        type: NotificationType.post_liked,
+        title: 'x',
+      }),
+    ).toBe(false);
+    expect(
+      svc.isSocial({
+        recipientId: 'u1',
+        type: NotificationType.post_liked,
+        title: 'x',
+      }),
+    ).toBe(false);
+    expect(
+      svc.isSocial({
+        recipientId: 'u1',
+        actorId: 'u2',
+        type: NotificationType.post_liked,
+        title: 'x',
+      }),
+    ).toBe(true);
   });
 });

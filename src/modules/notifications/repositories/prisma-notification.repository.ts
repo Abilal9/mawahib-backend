@@ -1,16 +1,20 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../../infrastructure/database/prisma.service';
-import { notificationListWhere, type NotificationCursor } from '../notification-page';
-import { NotificationType } from '@prisma/client';
+import {
+  notificationListWhere,
+  type NotificationCursor,
+} from '../notification-page';
+import { NotificationType, Prisma } from '@prisma/client';
 import {
   CreateNotificationInput,
   NotificationRepository,
   NotificationWithActor,
 } from './notification.repository';
-
-const actorInclude = {
-  actor: { include: { profile: true } },
-} as const;
+import {
+  insertNotificationOnce,
+  notificationActorInclude as actorInclude,
+} from './notification-insert';
+import { lockUsersThenPair, pairBlocked } from '../../user-blocks/pair-block';
 
 @Injectable()
 export class PrismaNotificationRepository implements NotificationRepository {
@@ -50,6 +54,24 @@ export class PrismaNotificationRepository implements NotificationRepository {
       }
       throw err;
     }
+  }
+
+  async createUnlessPairBlocked(
+    input: CreateNotificationInput,
+    actorId: string,
+  ): Promise<NotificationWithActor | null> {
+    return this.prisma.$transaction(
+      async (tx) => {
+        await lockUsersThenPair(tx, actorId, input.recipientId);
+        if (await pairBlocked(tx, actorId, input.recipientId)) return null;
+        return insertNotificationOnce(tx, input);
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        maxWait: 5_000,
+        timeout: 10_000,
+      },
+    );
   }
 
   listForUser(

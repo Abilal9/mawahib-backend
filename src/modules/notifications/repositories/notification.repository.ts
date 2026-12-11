@@ -25,6 +25,14 @@ import { NotificationCursor } from '../notification-page';
 
 export interface NotificationRepository {
   create(input: CreateNotificationInput): Promise<NotificationWithActor>;
+  /**
+   * Social notice write: locks the pair, then inserts only when no active block
+   * exists. Returns null when the block won.
+   */
+  createUnlessPairBlocked(
+    input: CreateNotificationInput,
+    actorId: string,
+  ): Promise<NotificationWithActor | null>;
   listForUser(
     recipientId: string,
     options: {

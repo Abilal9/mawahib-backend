@@ -8,7 +8,11 @@ import { randomUUID } from 'crypto';
 import { PrismaService } from '../../infrastructure/database/prisma.service';
 import { lockUsersThenPair } from './pair-block';
 
-const TX = { maxWait: 5000, timeout: 10000 } as const;
+const TX = {
+  isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+  maxWait: 5000,
+  timeout: 10000,
+} as const;
 const DEFAULT_TAKE = 20;
 const BLOCK_CURSOR_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;

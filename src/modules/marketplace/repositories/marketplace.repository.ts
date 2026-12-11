@@ -157,6 +157,8 @@ export interface CreateWorkRequestInput {
   jobListingId?: string | null;
   jobApplicationId?: string | null;
   serviceOfferingId?: string | null;
+  /** Sender-scoped retry key and payload hash for service/direct creation. */
+  creation?: { key: string; hash: string } | null;
 }
 
 export interface WorkRequestEventInput {
@@ -361,6 +363,11 @@ export interface MarketplaceRepository {
     input: CreateWorkRequestInput,
   ): Promise<WorkRequestWithRelations>;
   findWorkRequestById(id: string): Promise<WorkRequestWithRelations | null>;
+  /** Includes soft-deleted rows so a replay can report them as unavailable. */
+  findWorkRequestByCreationKey(
+    senderUserId: string,
+    key: string,
+  ): Promise<WorkRequestWithRelations | null>;
   findWorkRequestByApplicationId(
     applicationId: string,
   ): Promise<WorkRequestWithRelations | null>;

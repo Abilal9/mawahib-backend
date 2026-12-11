@@ -1076,6 +1076,11 @@ model WorkRequest {
   rejectionComment      String            @default("") @map("rejection_comment")
   /// Bumped by a database trigger when status, terms, proposal, engagement, title, or deletion change.
   revision              Int               @default(0)
+  /// Sender-scoped retry key for service/direct creation; unique per sender where set
+  /// (partial index work_requests_sender_idem_key, defined in SQL).
+  creationIdempotencyKey String?          @map("creation_idempotency_key") @db.Uuid
+  /// SHA-256 of the normalized create payload sent with creationIdempotencyKey.
+  creationRequestHash   String?           @map("creation_request_hash") @db.Char(64)
   senderLastViewedAt    DateTime?         @map("sender_last_viewed_at")
   recipientLastViewedAt DateTime?         @map("recipient_last_viewed_at")
   deletedAt             DateTime?         @map("deleted_at")

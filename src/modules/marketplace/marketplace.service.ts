@@ -4,6 +4,7 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
@@ -131,6 +132,19 @@ import {
 import { acceptedGoogleMapsUrl } from './google-maps-url';
 import { attachmentsLocked } from './review-state';
 import { appUpdateRequired, workRequestChanged } from './work-request-conflict';
+import {
+  type CreationKey,
+  creationKeyFor,
+  creationKeyReused,
+  creationUnavailable,
+  isCreationKeyViolation,
+} from './work-request-creation-key';
+
+/** `replayed` marks a retry that returned the request its key already created. */
+export type WorkRequestCreation = {
+  workRequest: WorkRequestResponseDto;
+  replayed: boolean;
+};
 
 /** Cap per work request so a party cannot fill storage with attachments. */
 const MAX_WORK_REQUEST_ATTACHMENTS = 10;
@@ -146,6 +160,8 @@ const ENGAGEMENT_SOURCE_BY_REQUEST_SOURCE: Record<
 
 @Injectable()
 export class MarketplaceService {
+  private readonly logger = new Logger(MarketplaceService.name);
+
   constructor(
     @Inject(MARKETPLACE_REPOSITORY)
     private readonly marketplace: MarketplaceRepository,
@@ -1019,8 +1035,12 @@ export class MarketplaceService {
   async createServiceWorkRequest(
     userId: string,
     dto: CreateServiceWorkRequestDto,
-  ): Promise<WorkRequestResponseDto> {
+  ): Promise<WorkRequestCreation> {
     await this.requireUser(userId);
+    const creation = creationKeyFor('service_request', dto);
+    // A committed request replays even if its offering has since changed.
+    const replay = creation && (await this.replayCreation(userId, creation));
+    if (replay) return replay;
     const offering = await this.marketplace.findServiceOfferingById(
       dto.serviceOfferingId,
     );
@@ -1031,7 +1051,7 @@ export class MarketplaceService {
       throw new ForbiddenException('Cannot request your own service');
     }
 
-    const created = await this.marketplace.createWorkRequest({
+    const created = await this.createOrReplay(userId, creation, {
       source: WorkRequestSource.service_request,
       senderUserId: userId,
       recipientUserId: offering.userId,
@@ -1041,21 +1061,28 @@ export class MarketplaceService {
       title: offering.title,
       terms: this.serviceTerms(offering, dto),
     });
-    await this.notifyWorkRequestEvent({
+    if ('replayed' in created) return created;
+    await this.notifyCreatedWorkRequest({
       recipientId: offering.userId,
       actorId: userId,
       summary: 'sent you a work request',
       jobTitle: created.title,
       workRequestId: created.id,
     });
-    return WorkRequestResponseDto.fromEntity(created, userId);
+    return {
+      workRequest: WorkRequestResponseDto.fromEntity(created, userId),
+      replayed: false,
+    };
   }
 
   async createDirectWorkRequest(
     userId: string,
     dto: CreateDirectWorkRequestDto,
-  ): Promise<WorkRequestResponseDto> {
+  ): Promise<WorkRequestCreation> {
     await this.requireUser(userId);
+    const creation = creationKeyFor('direct_request', dto);
+    const replay = creation && (await this.replayCreation(userId, creation));
+    if (replay) return replay;
     if (dto.recipientUserId === userId) {
       throw new ForbiddenException('Cannot send a request to yourself');
     }
@@ -1075,7 +1102,7 @@ export class MarketplaceService {
       dto.currency ?? providerCurrency ?? undefined,
     );
 
-    const created = await this.marketplace.createWorkRequest({
+    const created = await this.createOrReplay(userId, creation, {
       source: WorkRequestSource.direct_request,
       senderUserId: userId,
       recipientUserId: dto.recipientUserId,
@@ -1090,14 +1117,61 @@ export class MarketplaceService {
         notes: dto.message?.trim() ?? '',
       },
     });
-    await this.notifyWorkRequestEvent({
+    if ('replayed' in created) return created;
+    await this.notifyCreatedWorkRequest({
       recipientId: dto.recipientUserId,
       actorId: userId,
       summary: 'sent you a work request',
       jobTitle: created.title,
       workRequestId: created.id,
     });
-    return WorkRequestResponseDto.fromEntity(created, userId);
+    return {
+      workRequest: WorkRequestResponseDto.fromEntity(created, userId),
+      replayed: false,
+    };
+  }
+
+  /**
+   * The request a key already created, or null when the key is new. A key
+   * reused for a different payload or operation is refused.
+   */
+  private async replayCreation(
+    userId: string,
+    creation: CreationKey,
+  ): Promise<WorkRequestCreation | null> {
+    const existing = await this.marketplace.findWorkRequestByCreationKey(
+      userId,
+      creation.key,
+    );
+    if (!existing) return null;
+    if (existing.creationRequestHash !== creation.hash) {
+      throw creationKeyReused();
+    }
+    if (existing.deletedAt) throw creationUnavailable();
+    return {
+      workRequest: WorkRequestResponseDto.fromEntity(existing, userId),
+      replayed: true,
+    };
+  }
+
+  /**
+   * Inserts the request with its key. A concurrent submission of the same key
+   * loses on the partial unique index after its transaction rolled back, and
+   * returns the winner's request without notifying again.
+   */
+  private async createOrReplay(
+    userId: string,
+    creation: CreationKey | null,
+    input: Parameters<MarketplaceRepository['createWorkRequest']>[0],
+  ): Promise<WorkRequestWithRelations | WorkRequestCreation> {
+    try {
+      return await this.marketplace.createWorkRequest({ ...input, creation });
+    } catch (err: unknown) {
+      if (!creation || !isCreationKeyViolation(err)) throw err;
+      const replay = await this.replayCreation(userId, creation);
+      if (!replay) throw workRequestChanged();
+      return replay;
+    }
   }
 
   async listMyWorkRequests(
@@ -1566,14 +1640,15 @@ export class MarketplaceService {
       );
     }
 
+    // Registering the same uploaded file again (a retry) returns the
+    // attachment it already made instead of failing.
     const existing = await this.marketplace.listWorkRequestAttachments(id);
+    const already = existing.find((a) => a.mediaAssetId === asset.id);
+    if (already) return WorkRequestAttachmentResponseDto.fromEntity(already);
     if (existing.length >= MAX_WORK_REQUEST_ATTACHMENTS) {
       throw new BadRequestException(
         `A work request can have at most ${MAX_WORK_REQUEST_ATTACHMENTS} attachments`,
       );
-    }
-    if (existing.some((a) => a.mediaAssetId === asset.id)) {
-      throw new ConflictException('This file is already attached');
     }
 
     try {
@@ -1593,6 +1668,9 @@ export class MarketplaceService {
         'code' in err &&
         (err as { code: string }).code === 'P2002'
       ) {
+        const current = await this.marketplace.listWorkRequestAttachments(id);
+        const raced = current.find((a) => a.mediaAssetId === asset.id);
+        if (raced) return WorkRequestAttachmentResponseDto.fromEntity(raced);
         throw new ConflictException('This file is already attached');
       }
       throw err;
@@ -1966,6 +2044,22 @@ export class MarketplaceService {
         verb === 'added'
           ? 'Attachments can no longer be added to this request'
           : 'Attachments can no longer be removed from this request',
+      );
+    }
+  }
+
+  /**
+   * The request is already committed, and a retry replays without notifying,
+   * so a notification failure must not turn a successful create into an error.
+   */
+  private async notifyCreatedWorkRequest(
+    input: Parameters<MarketplaceService['notifyWorkRequestEvent']>[0],
+  ): Promise<void> {
+    try {
+      await this.notifyWorkRequestEvent(input);
+    } catch (err) {
+      this.logger.warn(
+        `Work request ${input.workRequestId} created but its notification failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }

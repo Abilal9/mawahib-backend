@@ -414,6 +414,11 @@ export class CreateServiceWorkRequestDto {
   @IsString()
   @MaxLength(120)
   deadlineLabel?: string;
+
+  /** Retry key for one submission; resending it returns the request it created. */
+  @IsOptional()
+  @IsUUID()
+  idempotencyKey?: string;
 }
 
 export class CreateDirectWorkRequestDto {
@@ -463,6 +468,11 @@ export class CreateDirectWorkRequestDto {
   @IsString()
   @MaxLength(120)
   deadlineLabel?: string;
+
+  /** Retry key for one submission; resending it returns the request it created. */
+  @IsOptional()
+  @IsUUID()
+  idempotencyKey?: string;
 }
 
 /** Optional for current clients; a stale value is refused with WORK_REQUEST_CHANGED. */

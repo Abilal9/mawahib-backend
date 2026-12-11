@@ -2944,17 +2944,18 @@ describe('MarketplaceService', () => {
       ).rejects.toBeInstanceOf(ForbiddenException);
     });
 
-    it('rejects a file that is already attached', async () => {
+    it('returns the existing attachment when the same file is registered again', async () => {
       marketplace.findWorkRequestById.mockResolvedValue(workRequest());
       media.requireReadyOwnedAssets.mockResolvedValue([asset]);
       marketplace.listWorkRequestAttachments.mockResolvedValue([attachment]);
 
-      await expect(
-        service.addWorkRequestAttachment('tal-1', 'wr-1', {
-          mediaAssetId: asset.id,
-          originalFileName: 'brief.pdf',
-        }),
-      ).rejects.toBeInstanceOf(ConflictException);
+      const result = await service.addWorkRequestAttachment('tal-1', 'wr-1', {
+        mediaAssetId: asset.id,
+        originalFileName: 'brief.pdf',
+      });
+
+      expect(result.id).toBe(attachment.id);
+      expect(marketplace.createWorkRequestAttachment).not.toHaveBeenCalled();
     });
 
     it('returns a signed url for a party', async () => {

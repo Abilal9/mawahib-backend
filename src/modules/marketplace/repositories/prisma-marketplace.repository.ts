@@ -993,6 +993,8 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
       jobListingId: input.jobListingId ?? null,
       jobApplicationId: input.jobApplicationId ?? null,
       serviceOfferingId: input.serviceOfferingId ?? null,
+      creationIdempotencyKey: input.creation?.key ?? null,
+      creationRequestHash: input.creation?.hash ?? null,
       title: input.title,
       status: WorkRequestStatus.pending,
       termsJson: toJson(input.terms),
@@ -1041,6 +1043,16 @@ export class PrismaMarketplaceRepository implements MarketplaceRepository {
         data: this.workRequestData(input),
         include: workRequestInclude,
       });
+    });
+  }
+
+  findWorkRequestByCreationKey(
+    senderUserId: string,
+    key: string,
+  ): Promise<WorkRequestWithRelations | null> {
+    return this.prisma.workRequest.findFirst({
+      where: { senderUserId, creationIdempotencyKey: key },
+      include: workRequestInclude,
     });
   }
 

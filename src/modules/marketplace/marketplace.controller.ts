@@ -9,8 +9,10 @@ import {
   Patch,
   Post,
   Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import type { JwtPayload } from '../auth/strategies/jwt.strategy';
@@ -53,7 +55,10 @@ import {
   WorkRequestUnreadSummaryDto,
 } from './dto/marketplace-response.dto';
 import { ListReceivedReviewsQueryDto } from '../reviews/dto/list-reviews.dto';
-import { MarketplaceService } from './marketplace.service';
+import {
+  MarketplaceService,
+  type WorkRequestCreation,
+} from './marketplace.service';
 
 @Controller('job-listings')
 @UseGuards(JwtAuthGuard)
@@ -222,25 +227,45 @@ export class EngagementsController {
   }
 }
 
+/** A key replay answers 200 with the original request instead of 201. */
+function creationResponse(
+  response: Response,
+  result: WorkRequestCreation,
+): WorkRequestResponseDto {
+  if (result.replayed) {
+    response.status(200);
+    response.setHeader('Idempotency-Replayed', 'true');
+  }
+  return result.workRequest;
+}
+
 @Controller('work-requests')
 @UseGuards(JwtAuthGuard)
 export class WorkRequestsController {
   constructor(private readonly marketplace: MarketplaceService) {}
 
   @Post('service')
-  createServiceRequest(
+  async createServiceRequest(
     @CurrentUser() user: JwtPayload,
     @Body() dto: CreateServiceWorkRequestDto,
+    @Res({ passthrough: true }) response: Response,
   ): Promise<WorkRequestResponseDto> {
-    return this.marketplace.createServiceWorkRequest(user.sub, dto);
+    return creationResponse(
+      response,
+      await this.marketplace.createServiceWorkRequest(user.sub, dto),
+    );
   }
 
   @Post('direct')
-  createDirectRequest(
+  async createDirectRequest(
     @CurrentUser() user: JwtPayload,
     @Body() dto: CreateDirectWorkRequestDto,
+    @Res({ passthrough: true }) response: Response,
   ): Promise<WorkRequestResponseDto> {
-    return this.marketplace.createDirectWorkRequest(user.sub, dto);
+    return creationResponse(
+      response,
+      await this.marketplace.createDirectWorkRequest(user.sub, dto),
+    );
   }
 
   @Get(':id')

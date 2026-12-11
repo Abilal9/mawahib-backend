@@ -72,12 +72,19 @@ function harness(options: {
       }),
     },
     staffMember: {
-      findFirst: jest.fn(async (): Promise<{ id: string; status: string; role: string; linkedProductUserId: string | null }> => ({
-        id: 'assignee',
-        status: 'active',
-        role: 'operator',
-        linkedProductUserId: null,
-      })),
+      findFirst: jest.fn(
+        async (): Promise<{
+          id: string;
+          status: string;
+          role: string;
+          linkedProductUserId: string | null;
+        } | null> => ({
+          id: 'assignee',
+          status: 'active',
+          role: 'operator',
+          linkedProductUserId: null,
+        }),
+      ),
     },
     workEngagement: {
       update: jest.fn(),

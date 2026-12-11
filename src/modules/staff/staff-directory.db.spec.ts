@@ -55,8 +55,22 @@ describe('staff directory and audit', () => {
         invitedEmail: null,
       },
     });
-    const directory = await admin.listStaffDirectory({});
+    await prisma.staffMember.create({
+      data: {
+        issuer: 'https://other-staff.example/auth/v1',
+        subjectId: crypto.randomUUID(),
+        status: 'active',
+        invitedEmail: 'foreign@other.example',
+      },
+    });
+    const directory = await admin.listStaffDirectory(
+      'https://staff.example/auth/v1',
+      {},
+    );
     expect(directory.total).toBe(5);
+    expect(directory.items.some((item) => item.invitedEmail === 'foreign@other.example')).toBe(
+      false,
+    );
     expect([...new Set(directory.items.map((item) => item.status))].sort()).toEqual([...states].sort());
     expect(directory.items.some((item) => item.invitedEmail === null)).toBe(true);
     const linked = directory.items.find((item) => item.linkedAccount);

@@ -47,8 +47,14 @@ export class AdminReadController {
 
   @Get('staff-members')
   @StaffOnly()
-  staffMembers(@Query() query: Record<string, unknown>) {
-    return this.admin.listStaffDirectory(query);
+  staffMembers(
+    @CurrentStaff() actor: StaffIdentity | undefined,
+    @Query() query: Record<string, unknown>,
+  ) {
+    if (!actor?.issuer || !actor.sub) {
+      throw new UnauthorizedException();
+    }
+    return this.admin.listStaffDirectory(actor.issuer, query);
   }
 
   @Get('staff-audit')

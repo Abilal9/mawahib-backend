@@ -72,7 +72,7 @@ function harness(options: {
       }),
     },
     staffMember: {
-      findUnique: jest.fn(async (): Promise<{ id: string; status: string; role: string; linkedProductUserId: string | null }> => ({
+      findFirst: jest.fn(async (): Promise<{ id: string; status: string; role: string; linkedProductUserId: string | null }> => ({
         id: 'assignee',
         status: 'active',
         role: 'operator',
@@ -186,7 +186,7 @@ describe('dispute case actions', () => {
     expect(tx.invoice.update).not.toHaveBeenCalled();
     expect(tx.contentReport.update).not.toHaveBeenCalled();
     expect(tx.user.update).not.toHaveBeenCalled();
-    expect(tx.staffMember.findUnique).not.toHaveBeenCalled();
+    expect(tx.staffMember.findFirst).not.toHaveBeenCalled();
     expect(tx.notification.create).not.toHaveBeenCalled();
   });
 
@@ -254,15 +254,41 @@ describe('dispute case actions', () => {
     expect(closed.tx.disputeCase.updateMany).not.toHaveBeenCalled();
     expect(closed.tx.disputeCaseEvent.create.mock.calls[0][0].data.resultingRevision).toBe(4);
     const unavailable = harness();
-    unavailable.tx.staffMember.findUnique.mockResolvedValue({ id: 'x', status: 'inactive', role: 'operator', linkedProductUserId: null });
+    unavailable.tx.staffMember.findFirst.mockResolvedValue({ id: 'x', status: 'inactive', role: 'operator', linkedProductUserId: null });
     await expect(unavailable.service.changeAssignment(CASE_ID, ACTOR, {
       assigneeStaffMemberId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
       note: 'Hand off',
       expectedRevision: 0,
       idempotencyKey: KEY,
     })).rejects.toMatchObject({ response: { code: 'ASSIGNEE_UNAVAILABLE' } });
+    const foreign = harness();
+    foreign.tx.staffMember.findFirst.mockResolvedValue(null);
+    await expect(foreign.service.changeAssignment(CASE_ID, ACTOR, {
+      assigneeStaffMemberId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      note: 'Foreign issuer',
+      expectedRevision: 0,
+      idempotencyKey: KEY,
+    })).rejects.toMatchObject({ response: { code: 'ASSIGNEE_UNAVAILABLE' } });
+    expect(foreign.tx.staffMember.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          issuer: ACTOR.issuer,
+        },
+      }),
+    );
+    expect(foreign.tx.disputeCase.updateMany).not.toHaveBeenCalled();
+    const missing = harness();
+    missing.tx.staffMember.findFirst.mockResolvedValue(null);
+    await expect(missing.service.changeAssignment(CASE_ID, ACTOR, {
+      assigneeStaffMemberId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      note: 'Missing id',
+      expectedRevision: 0,
+      idempotencyKey: KEY,
+    })).rejects.toMatchObject({ response: { code: 'ASSIGNEE_UNAVAILABLE' } });
+    expect(missing.tx.disputeCase.updateMany).not.toHaveBeenCalled();
     const participant = harness();
-    participant.tx.staffMember.findUnique.mockResolvedValue({
+    participant.tx.staffMember.findFirst.mockResolvedValue({
       id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
       status: 'active',
       role: 'operator',
@@ -275,12 +301,29 @@ describe('dispute case actions', () => {
       idempotencyKey: KEY,
     })).rejects.toMatchObject({ response: { code: 'ASSIGNEE_IS_PARTICIPANT' } });
     const same = harness({ assignee: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' });
+    same.tx.staffMember.findFirst.mockResolvedValue({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      status: 'active',
+      role: 'operator',
+      linkedProductUserId: null,
+    });
     await expect(same.service.changeAssignment(CASE_ID, ACTOR, {
       assigneeStaffMemberId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
       note: 'Again',
       expectedRevision: 0,
       idempotencyKey: KEY,
     })).rejects.toMatchObject({ response: { code: 'DISPUTE_CASE_NO_CHANGE' } });
+    const foreignCurrent = harness({
+      assignee: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    });
+    foreignCurrent.tx.staffMember.findFirst.mockResolvedValue(null);
+    await expect(foreignCurrent.service.changeAssignment(CASE_ID, ACTOR, {
+      assigneeStaffMemberId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      note: 'Already foreign',
+      expectedRevision: 0,
+      idempotencyKey: KEY,
+    })).rejects.toMatchObject({ response: { code: 'ASSIGNEE_UNAVAILABLE' } });
+    expect(foreignCurrent.tx.disputeCase.updateMany).not.toHaveBeenCalled();
     const locked = harness({ status: 'closed' });
     await expect(locked.service.changeAssignment(CASE_ID, ACTOR, {
       assigneeStaffMemberId: null,

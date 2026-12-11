@@ -41,7 +41,7 @@ const listSelect = {
       provider: { select: { id: true, displayName: true, accountStatus: true, deletedAt: true } },
     },
   },
-  assignee: { select: { id: true, invitedEmail: true, status: true } },
+  assignee: { select: { id: true, invitedEmail: true, status: true, issuer: true } },
 } satisfies Prisma.DisputeCaseSelect;
 
 type ListRow = Prisma.DisputeCaseGetPayload<{ select: typeof listSelect }>;
@@ -85,7 +85,7 @@ export class DisputeCaseService {
     ]);
     const page = slice(rows, parsed.limit, (row) => ({ at: row.createdAt.toISOString(), id: row.id }));
     return {
-      items: page.items.map((row) => toListItem(row, member.id)),
+      items: page.items.map((row) => toListItem(row, member.id, actor.issuer)),
       nextCursor: page.nextCursor,
       total,
       matchCount,
@@ -129,7 +129,7 @@ export class DisputeCaseService {
           select: { id: true, invitedEmail: true },
         })
       : [];
-    return toDetail(row, otherCases, member, knownStaff);
+    return toDetail(row, otherCases, member, knownStaff, actor.issuer);
   }
 
   async assignees(id: string, actor: { issuer: string; subjectId: string }) {
@@ -152,7 +152,11 @@ export class DisputeCaseService {
     }
     if (!disputeCase) throw new NotFoundException('Dispute case not found.');
     const operators = await this.prisma.staffMember.findMany({
-      where: { status: StaffMembershipStatus.active, role: StaffRole.operator },
+      where: {
+        issuer: actor.issuer,
+        status: StaffMembershipStatus.active,
+        role: StaffRole.operator,
+      },
       orderBy: [{ invitedEmail: 'asc' }, { id: 'asc' }],
       select: { id: true, invitedEmail: true, linkedProductUserId: true },
     });
@@ -169,7 +173,7 @@ export class DisputeCaseService {
 }
 
 const detailInclude = {
-  assignee: { select: { id: true, invitedEmail: true, status: true } },
+  assignee: { select: { id: true, invitedEmail: true, status: true, issuer: true } },
   closedBy: { select: { id: true, invitedEmail: true } },
   engagement: {
     select: {
@@ -243,8 +247,9 @@ const detailInclude = {
 type DetailRow = Prisma.DisputeCaseGetPayload<{ include: typeof detailInclude }>;
 type Person = { id: string; displayName: string; accountStatus: string; deletedAt: Date | null };
 type StaffRef = { id: string; invitedEmail: string | null };
+type AssigneeRef = StaffRef & { status: StaffMembershipStatus; issuer: string };
 
-function toListItem(row: ListRow, viewerId: string) {
+function toListItem(row: ListRow, viewerId: string, viewerIssuer: string) {
   return {
     id: row.id,
     status: row.status,
@@ -262,7 +267,7 @@ function toListItem(row: ListRow, viewerId: string) {
     },
     client: party(row.engagement.client),
     provider: party(row.engagement.provider),
-    assignee: assignee(row.assignee, viewerId),
+    assignee: assignee(row.assignee, viewerId, viewerIssuer),
     reason: row.openedEvent?.note.trim() ? row.openedEvent.note : null,
     engagementStillDisputed: row.isLatest && row.engagement.status === WorkEngagementStatus.disputed,
   };
@@ -273,6 +278,7 @@ function toDetail(
   otherCases: Array<{ id: string; status: DisputeCaseStatus; createdAt: Date }>,
   viewer: { id: string; linkedProductUserId: string | null },
   knownStaff: StaffRef[],
+  viewerIssuer: string,
 ) {
   const opening = row.openedEventId
     ? row.engagement.events.find((event) => event.id === row.openedEventId) ?? null
@@ -326,7 +332,7 @@ function toDetail(
       openedAt: item.createdAt.toISOString(),
     })),
     assignment: {
-      assignee: assignee(row.assignee, viewer.id),
+      assignee: assignee(row.assignee, viewer.id, viewerIssuer),
       assignedAt: iso(row.assignedAt),
     },
     engagement: {
@@ -421,7 +427,7 @@ function toDetail(
             row.status,
             viewer.id,
             row.assigneeStaffMemberId,
-            row.assignee?.status === 'active',
+            assigneeHandles(row.assignee, viewerIssuer),
             resolutions,
             row.isLatest &&
               (row.engagement.status === WorkEngagementStatus.in_progress ||
@@ -469,13 +475,30 @@ function staffRef(id: string | null, known: Map<string, StaffRef>) {
   return { staffMemberId: id, label: member ? label(member) : 'Staff operator' };
 }
 
-function assignee(member: (StaffRef & { status: StaffMembershipStatus }) | null, viewerId: string) {
+function assigneeHandles(
+  member: AssigneeRef | null | undefined,
+  viewerIssuer: string,
+): boolean {
+  return Boolean(
+    member &&
+      member.issuer === viewerIssuer &&
+      member.status === StaffMembershipStatus.active,
+  );
+}
+
+function assignee(
+  member: AssigneeRef | null,
+  viewerId: string,
+  viewerIssuer: string,
+) {
   if (!member) return null;
+  const sameIssuer = member.issuer === viewerIssuer;
   return {
     staffMemberId: member.id,
     label: label(member),
-    membershipStatus: member.status,
-    isSelf: member.id === viewerId,
+    // Foreign-issuer assignees stay on the case but cannot handle work for this issuer.
+    membershipStatus: sameIssuer ? member.status : 'unavailable',
+    isSelf: sameIssuer && member.id === viewerId,
   };
 }
 

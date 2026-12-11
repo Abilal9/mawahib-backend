@@ -177,12 +177,11 @@ export class DisputeCaseActionsService {
     const replayed = await replay(tx, id, staff, parsed.idempotencyKey, hash);
     if (replayed) return replayed;
     if (current.revision !== parsed.expectedRevision) conflict('DISPUTE_CASE_CONFLICT', 'This case changed. Refresh it before trying again.');
-    if (current.assignee_staff_member_id === parsed.assigneeStaffMemberId) {
-      conflict('DISPUTE_CASE_NO_CHANGE', 'The assignment is already set.');
-    }
     if (parsed.assigneeStaffMemberId) {
-      const assignee = await tx.staffMember.findUnique({
-        where: { id: parsed.assigneeStaffMemberId },
+      // Same issuer only — validate before no-change so a foreign current ID
+      // cannot hide behind DISPUTE_CASE_NO_CHANGE.
+      const assignee = await tx.staffMember.findFirst({
+        where: { id: parsed.assigneeStaffMemberId, issuer: actor.issuer },
         select: { id: true, status: true, role: true, linkedProductUserId: true },
       });
       if (!assignee || assignee.status !== StaffMembershipStatus.active || assignee.role !== StaffRole.operator) {
@@ -194,6 +193,9 @@ export class DisputeCaseActionsService {
       ) {
         conflict('ASSIGNEE_IS_PARTICIPANT', 'That operator is a participant in this engagement.');
       }
+    }
+    if (current.assignee_staff_member_id === parsed.assigneeStaffMemberId) {
+      conflict('DISPUTE_CASE_NO_CHANGE', 'The assignment is already set.');
     }
     const action =
       current.assignee_staff_member_id == null

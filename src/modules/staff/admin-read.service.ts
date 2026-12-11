@@ -460,9 +460,10 @@ export class AdminReadService {
     };
   }
 
-  async listStaffDirectory(query: Record<string, unknown>) {
+  async listStaffDirectory(issuer: string, query: Record<string, unknown>) {
     const parsed = staffDirectoryQuery(query);
-    const where = createdPageWhere({}, parsed.cursor);
+    const match = { issuer };
+    const where = createdPageWhere(match, parsed.cursor);
     const [rows, total] = await this.prisma.$transaction([
       this.prisma.staffMember.findMany({
         where,
@@ -478,7 +479,7 @@ export class AdminReadService {
           linkedProductUser: { select: { id: true, displayName: true, deletedAt: true } },
         },
       }),
-      this.prisma.staffMember.count(),
+      this.prisma.staffMember.count({ where: match }),
     ], { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
     const paged = page(rows, parsed.limit, (row) => ({ at: row.createdAt.toISOString(), id: row.id }));
     return {

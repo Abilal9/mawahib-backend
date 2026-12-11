@@ -1,7 +1,27 @@
 import { PrismaClient, WorkEngagementStatus } from '@prisma/client';
 import { DisputeCaseActionsService } from './dispute-case-actions.service';
 
-const databaseUrl = process.env.STAFF_CLOSURE_DATABASE_URL;
+const databaseUrl = localDatabaseUrl(process.env.STAFF_CLOSURE_DATABASE_URL);
+
+function localDatabaseUrl(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  let hostname = '';
+  let database = '';
+  try {
+    const parsed = new URL(value);
+    hostname = parsed.hostname;
+    database = parsed.pathname.replace(/^\//, '');
+  } catch {
+    throw new Error('STAFF_CLOSURE_DATABASE_URL is not a valid database URL.');
+  }
+  if (hostname !== '127.0.0.1' && hostname !== 'localhost') {
+    throw new Error('STAFF_CLOSURE_DATABASE_URL must point at a local disposable database.');
+  }
+  if (!/(race|test|tests|suites?|disposable|scratch)$/i.test(database)) {
+    throw new Error('STAFF_CLOSURE_DATABASE_URL must name a disposable database (…_test, …_race, …_suites).');
+  }
+  return value;
+}
 
 describe('staff closure transaction', () => {
   if (!databaseUrl) {
@@ -68,14 +88,14 @@ describe('staff closure transaction', () => {
         status: 'active',
       },
     });
-    const dispute = await prisma.disputeCase.create({
-      data: {
-        engagementId,
-        openedEventId: opening.id,
-        origin: 'dispute_event',
-        status: 'in_review',
-        assigneeStaffMemberId: staff.id,
-      },
+    // engagement_events_open_dispute_case opens the case for the dispute event.
+    const opened = await prisma.disputeCase.findUniqueOrThrow({
+      where: { openedEventId: opening.id },
+    });
+    expect(opened).toMatchObject({ engagementId, origin: 'dispute_event', status: 'open' });
+    const dispute = await prisma.disputeCase.update({
+      where: { id: opened.id },
+      data: { status: 'in_review', assigneeStaffMemberId: staff.id },
     });
     let paymentId: string | null = null;
     if (paymentStatus !== 'none') {

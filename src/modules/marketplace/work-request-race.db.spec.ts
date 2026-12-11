@@ -6,6 +6,7 @@ import {
   MediaStatus,
   PrismaClient,
   WorkEngagementSource,
+  WorkEngagementStatus,
   WorkRequestEventType,
   WorkRequestSource,
   WorkRequestStatus,
@@ -29,6 +30,13 @@ function isLoopbackDisposable(url: string): boolean {
     if (parsed.hostname !== '127.0.0.1' && parsed.hostname !== 'localhost') {
       return false;
     }
+    if (
+      !/(race|test|tests|suites?|disposable|scratch)$/i.test(
+        parsed.pathname.replace(/^\//, ''),
+      )
+    ) {
+      return false;
+    }
     return !/supabase|amazonaws|pooler|railway|neon\.tech/i.test(url);
   } catch {
     return false;
@@ -44,7 +52,7 @@ describe('work request transitions and attachments under concurrency', () => {
     return;
   }
   if (!isLoopbackDisposable(databaseUrl)) {
-    it.skip('refuses a non-loopback WORK_REQUEST_RACE_DATABASE_URL', () =>
+    it.skip('refuses a WORK_REQUEST_RACE_DATABASE_URL that is not a local disposable database', () =>
       undefined);
     return;
   }
@@ -94,7 +102,7 @@ describe('work request transitions and attachments under concurrency', () => {
     return { sender, recipient, wr };
   }
 
-  async function posting() {
+  async function posting(coverLetter = '') {
     const owner = await user('o');
     const applicant = await user('a');
     const listing = await prisma.jobListing.create({
@@ -107,7 +115,7 @@ describe('work request transitions and attachments under concurrency', () => {
       },
     });
     const app = await prisma.jobApplication.create({
-      data: { listingId: listing.id, applicantId: applicant },
+      data: { listingId: listing.id, applicantId: applicant, coverLetter },
     });
     const wr = await repo.createWorkRequest({
       source: WorkRequestSource.job_posting,
@@ -317,10 +325,7 @@ describe('work request transitions and attachments under concurrency', () => {
 
   describe('displayed-revision acceptance through the service', () => {
     const inert = () =>
-      new Proxy(
-        {},
-        { get: () => () => Promise.resolve(undefined) },
-      ) as never;
+      new Proxy({}, { get: () => () => Promise.resolve(undefined) }) as never;
     const service = new MarketplaceService(
       repo,
       inert(),
@@ -560,6 +565,10 @@ describe('work request transitions and attachments under concurrency', () => {
     expect(row.status).toBe(WorkRequestStatus.pending);
     expect(row.revision).toBe(wr.revision);
     expect(await terminalEvents(wr.id)).toBe(0);
+    expect(
+      (await prisma.jobApplication.findUniqueOrThrow({ where: { id: app.id } }))
+        .status,
+    ).toBe(JobApplicationStatus.submitted);
   });
 
   it('never leaves a withdrawn request with a selected application', async () => {
@@ -1066,5 +1075,927 @@ describe('work request transitions and attachments under concurrency', () => {
       where: { id: created.id },
     });
     expect(row.deletedAt).not.toBeNull();
+  });
+
+  describe('owner, selection, freeze, and attachment races', () => {
+    const inert = () =>
+      new Proxy({}, { get: () => () => Promise.resolve(undefined) }) as never;
+    const service = new MarketplaceService(
+      repo,
+      inert(),
+      inert(),
+      inert(),
+      { get: () => undefined } as never,
+      inert(),
+      inert(),
+      inert(),
+      inert(),
+    );
+    const HOLD_TRIGGERS: Array<[string, string, string]> = [
+      ['race_hold_engagement_events', 'AFTER INSERT', 'engagement_events'],
+      ['race_hold_work_request_events', 'AFTER INSERT', 'work_request_events'],
+      [
+        'race_hold_attachments',
+        'BEFORE INSERT OR UPDATE',
+        'work_request_attachments',
+      ],
+      ['race_hold_work_requests', 'AFTER INSERT', 'work_requests'],
+      ['race_hold_applications', 'BEFORE UPDATE', 'job_applications'],
+    ];
+
+    // Test-only fault injection: a marked row sleeps inside its real
+    // transaction (holding that transaction's locks), and 'race-fail' then
+    // aborts it, so each interleaving below is forced rather than hoped for.
+    beforeAll(async () => {
+      await prisma.$executeRawUnsafe(`
+        CREATE OR REPLACE FUNCTION race_hold() RETURNS trigger AS $$
+        DECLARE marker text;
+        BEGIN
+          IF TG_TABLE_NAME = 'work_request_attachments' THEN
+            marker := NEW.original_file_name;
+          ELSIF TG_TABLE_NAME = 'work_requests' THEN
+            marker := NEW.title;
+          ELSIF TG_TABLE_NAME = 'job_applications' THEN
+            marker := NEW.cover_letter;
+          ELSE
+            marker := NEW.note;
+          END IF;
+          IF marker IN ('race-hold', 'race-hold.pdf', 'race-fail') THEN
+            PERFORM pg_sleep(1);
+          END IF;
+          IF marker = 'race-fail' THEN
+            RAISE EXCEPTION 'race-fail';
+          END IF;
+          RETURN NEW;
+        END $$ LANGUAGE plpgsql
+      `);
+      for (const [name, timing, table] of HOLD_TRIGGERS) {
+        await prisma.$executeRawUnsafe(
+          `DROP TRIGGER IF EXISTS ${name} ON ${table}`,
+        );
+        await prisma.$executeRawUnsafe(
+          `CREATE TRIGGER ${name} ${timing} ON ${table} FOR EACH ROW EXECUTE FUNCTION race_hold()`,
+        );
+      }
+    });
+
+    afterAll(async () => {
+      try {
+        for (const [name, , table] of HOLD_TRIGGERS) {
+          await prisma.$executeRawUnsafe(
+            `DROP TRIGGER IF EXISTS ${name} ON ${table}`,
+          );
+        }
+      } finally {
+        await prisma.$executeRawUnsafe(
+          'DROP FUNCTION IF EXISTS race_hold() CASCADE',
+        );
+      }
+    });
+
+    async function sleepingPids(): Promise<number[]> {
+      const rows = await prisma.$queryRaw<Array<{ pid: number }>>`
+        SELECT pid FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event = 'PgSleep'`;
+      return rows.map((row) => row.pid);
+    }
+
+    /** True once some session waits on a lock that `holder` holds. */
+    async function blockedBy(holder: number): Promise<boolean> {
+      const rows = await prisma.$queryRaw<Array<{ n: number }>>`
+        SELECT count(*)::int AS n FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND wait_event_type = 'Lock'
+          AND ${holder}::int = ANY(pg_blocking_pids(pid))`;
+      return (rows[0]?.n ?? 0) > 0;
+    }
+
+    async function poll<T>(
+      probe: () => Promise<T | null | false>,
+      timeoutMs = 5_000,
+    ): Promise<T> {
+      const started = Date.now();
+      while (Date.now() - started < timeoutMs) {
+        const found = await probe();
+        if (found) return found;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error('interleaving did not reach the expected state');
+    }
+
+    function track(promise: Promise<unknown>) {
+      const state = { settled: false };
+      void promise.then(
+        () => {
+          state.settled = true;
+        },
+        () => {
+          state.settled = true;
+        },
+      );
+      return state;
+    }
+
+    /**
+     * Starts `first`, waits until its own session sleeps inside its
+     * transaction, then proves `second` waits on a lock held by that session.
+     */
+    async function interleave<A, B>(
+      first: () => Promise<A>,
+      second: () => Promise<B>,
+    ) {
+      const idle = new Set(await sleepingPids());
+      const a = first();
+      const aState = track(a);
+      const holder = await poll(async () => {
+        const fresh = (await sleepingPids()).filter((pid) => !idle.has(pid));
+        return fresh.length === 1 ? fresh[0] : null;
+      });
+      const b = second();
+      const bState = track(b);
+      await poll(() => blockedBy(holder));
+      expect(bState.settled).toBe(false);
+      expect(aState.settled).toBe(false);
+      return Promise.allSettled([a, b]);
+    }
+
+    const applicationEvents = (
+      workRequestId: string,
+      type: WorkRequestEventType,
+    ) => prisma.workRequestEvent.count({ where: { workRequestId, type } });
+
+    async function select(p: Awaited<ReturnType<typeof posting>>) {
+      await repo.updateApplicationStatus({
+        id: p.app.id,
+        status: JobApplicationStatus.accepted,
+        actorId: p.owner,
+        expectedStatus: JobApplicationStatus.submitted,
+        reviewer: true,
+        workRequest: { id: p.wr.id, expectedRevision: p.wr.revision },
+      });
+    }
+
+    const applicantAccepts = (
+      p: Awaited<ReturnType<typeof posting>>,
+      note?: string,
+    ) =>
+      repo.acceptWorkRequestTransactional({
+        note,
+        workRequestId: p.wr.id,
+        actorId: p.applicant,
+        agreedTerms: terms('Job', 100),
+        eventType: WorkRequestEventType.accepted,
+        engagementSource: WorkEngagementSource.listing_application,
+        expectedStatus: WorkRequestStatus.pending,
+        expectedRevision: p.wr.revision,
+        requireSelectedApplication: true,
+      });
+
+    async function postingState(p: Awaited<ReturnType<typeof posting>>) {
+      const [row, application, engagements, accepted, rejected] =
+        await Promise.all([
+          prisma.workRequest.findUniqueOrThrow({ where: { id: p.wr.id } }),
+          prisma.jobApplication.findUniqueOrThrow({ where: { id: p.app.id } }),
+          prisma.workEngagement.count({ where: { applicationId: p.app.id } }),
+          applicationEvents(p.wr.id, WorkRequestEventType.accepted),
+          applicationEvents(p.wr.id, WorkRequestEventType.rejected),
+        ]);
+      return { row, application, engagements, accepted, rejected };
+    }
+
+    const ownerRejects = (
+      p: Awaited<ReturnType<typeof posting>>,
+      note: string,
+    ) =>
+      repo.updateWorkRequest({
+        id: p.wr.id,
+        expectedRevision: p.wr.revision,
+        from: WorkRequestStatus.pending,
+        to: WorkRequestStatus.rejected,
+        actorSide: 'recipient',
+        actorId: p.owner,
+        event: { type: WorkRequestEventType.rejected, actorId: p.owner, note },
+        applicationStatus: JobApplicationStatus.rejected,
+      });
+
+    it('refuses the selected applicant an accept that waited behind a committed owner reject', async () => {
+      const p = await posting();
+      await select(p);
+      const [rejected, accepted] = await interleave(
+        () => ownerRejects(p, 'race-hold'),
+        () => applicantAccepts(p),
+      );
+      expect(rejected.status).toBe('fulfilled');
+      expect(accepted.status === 'rejected' && accepted.reason).toMatchObject(
+        CHANGED,
+      );
+      const state = await postingState(p);
+      expect(state.row.status).toBe(WorkRequestStatus.rejected);
+      expect(state.row.workEngagementId).toBeNull();
+      expect(state.application.status).toBe(JobApplicationStatus.rejected);
+      expect([state.engagements, state.accepted, state.rejected]).toEqual([
+        0, 0, 1,
+      ]);
+    });
+
+    it("refuses an owner reject that waited behind the selected applicant's committed accept", async () => {
+      const p = await posting();
+      await select(p);
+      const [accepted, rejected] = await interleave(
+        () => applicantAccepts(p, 'race-hold'),
+        () => ownerRejects(p, ''),
+      );
+      expect(accepted.status).toBe('fulfilled');
+      expect(rejected.status === 'rejected' && rejected.reason).toMatchObject(
+        CHANGED,
+      );
+      const state = await postingState(p);
+      expect(state.row.status).toBe(WorkRequestStatus.pending_payment);
+      expect(state.row.workEngagementId).not.toBeNull();
+      expect(state.application.status).toBe(JobApplicationStatus.accepted);
+      expect([state.engagements, state.accepted, state.rejected]).toEqual([
+        1, 1, 0,
+      ]);
+    });
+
+    it.each([JobApplicationStatus.under_review, JobApplicationStatus.rejected])(
+      'refuses an applicant accept that waited behind the owner moving the application to %s',
+      async (target) => {
+        const p = await posting('race-hold');
+        const [owner, accepted] = await interleave(
+          () =>
+            repo.updateApplicationStatus({
+              id: p.app.id,
+              status: target,
+              actorId: p.owner,
+              expectedStatus: JobApplicationStatus.submitted,
+              reviewer: true,
+              workRequest:
+                target === JobApplicationStatus.rejected
+                  ? {
+                      id: p.wr.id,
+                      expectedRevision: p.wr.revision,
+                      step: {
+                        from: WorkRequestStatus.pending,
+                        to: WorkRequestStatus.rejected,
+                        actorSide: 'recipient',
+                        actorId: p.owner,
+                        event: {
+                          type: WorkRequestEventType.rejected,
+                          actorId: p.owner,
+                        },
+                      },
+                    }
+                  : undefined,
+            }),
+          () => applicantAccepts(p),
+        );
+        expect(owner.status).toBe('fulfilled');
+        expect(accepted.status === 'rejected' && accepted.reason).toMatchObject(
+          CHANGED,
+        );
+        const state = await postingState(p);
+        expect(state.application.status).toBe(target);
+        expect(state.row.workEngagementId).toBeNull();
+        if (target === JobApplicationStatus.rejected) {
+          expect(state.row.status).toBe(WorkRequestStatus.rejected);
+          expect([state.engagements, state.accepted, state.rejected]).toEqual([
+            0, 0, 1,
+          ]);
+        } else {
+          expect(state.row.status).toBe(WorkRequestStatus.pending);
+          expect(state.row.revision).toBe(p.wr.revision);
+          expect([state.engagements, state.accepted, state.rejected]).toEqual([
+            0, 0, 0,
+          ]);
+        }
+      },
+    );
+
+    it('lets an applicant accept that waited behind the owner selection act on the committed selection', async () => {
+      const p = await posting('race-hold');
+      const [selected, accepted] = await interleave(
+        () => select(p),
+        () => applicantAccepts(p),
+      );
+      expect(selected.status).toBe('fulfilled');
+      expect(accepted.status).toBe('fulfilled');
+      const state = await postingState(p);
+      expect(state.row.status).toBe(WorkRequestStatus.pending_payment);
+      expect(state.application.status).toBe(JobApplicationStatus.accepted);
+      expect([state.engagements, state.accepted, state.rejected]).toEqual([
+        1, 1, 0,
+      ]);
+    });
+
+    it('refuses an owner status change made from a pre-selection view once the applicant accepted', async () => {
+      const p = await posting();
+      await select(p);
+      await applicantAccepts(p);
+      await expect(
+        repo.updateApplicationStatus({
+          id: p.app.id,
+          status: JobApplicationStatus.under_review,
+          actorId: p.owner,
+          expectedStatus: JobApplicationStatus.submitted,
+          reviewer: true,
+        }),
+      ).rejects.toMatchObject(CHANGED);
+      const state = await postingState(p);
+      expect(state.application.status).toBe(JobApplicationStatus.accepted);
+      expect([state.engagements, state.accepted, state.rejected]).toEqual([
+        1, 1, 0,
+      ]);
+    });
+
+    async function applicationWithoutRequest(title = 'Legacy job') {
+      const owner = await user('o');
+      const applicant = await user('a');
+      const listing = await prisma.jobListing.create({
+        data: {
+          posterId: owner,
+          title,
+          employmentType: EmploymentType.freelance,
+          location: 'Riyadh',
+          status: JobListingStatus.open,
+        },
+      });
+      const app = await prisma.jobApplication.create({
+        data: {
+          listingId: listing.id,
+          applicantId: applicant,
+          coverLetter: 'Hello',
+        },
+      });
+      return { owner, applicant, listing, app };
+    }
+
+    const requestsFor = (applicationId: string) =>
+      prisma.workRequest.findMany({
+        where: { jobApplicationId: applicationId },
+        include: { events: true },
+      });
+
+    it('recovers when a selection inserts its request while a competing insert is still uncommitted', async () => {
+      const { owner, listing, app } =
+        await applicationWithoutRequest('race-hold');
+      const [first, second] = await interleave(
+        () =>
+          service.patchApplication(owner, app.id, {
+            status: JobApplicationStatus.accepted,
+          }),
+        () =>
+          service.patchApplication(owner, app.id, {
+            status: JobApplicationStatus.accepted,
+          }),
+      );
+      // Both callers found no request and inserted; the second waited on the
+      // first's uncommitted key, hit the unique violation, and re-read the row.
+      const outcomes = [first, second];
+      expect(outcomes.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      const lost = outcomes.find(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      expect(lost?.reason).toMatchObject(CHANGED);
+      const requests = await requestsFor(app.id);
+      expect(requests).toHaveLength(1);
+      expect(requests[0].status).toBe(WorkRequestStatus.pending);
+      expect(
+        requests[0].events.filter(
+          (e) => e.type === WorkRequestEventType.created,
+        ),
+      ).toHaveLength(1);
+      expect(
+        await prisma.workRequest.count({ where: { jobListingId: listing.id } }),
+      ).toBe(1);
+      expect(
+        (
+          await prisma.jobApplication.findUniqueOrThrow({
+            where: { id: app.id },
+          })
+        ).status,
+      ).toBe(JobApplicationStatus.accepted);
+    });
+
+    it('recovers from the duplicate key when a competing selection creates the request first', async () => {
+      const { owner, applicant, listing, app } =
+        await applicationWithoutRequest();
+      let competitor: { id: string } | null = null;
+      const lookup = jest.spyOn(repo, 'findWorkRequestByApplicationId');
+      lookup.mockImplementationOnce(async () => {
+        // The competitor commits between this caller's check and its insert.
+        competitor = await repo.createWorkRequest({
+          source: WorkRequestSource.job_posting,
+          senderUserId: applicant,
+          recipientUserId: owner,
+          clientUserId: owner,
+          providerUserId: applicant,
+          jobListingId: listing.id,
+          jobApplicationId: app.id,
+          title: listing.title,
+          terms: terms('Legacy job', 100),
+        });
+        return null;
+      });
+      try {
+        const result = await service.patchApplication(owner, app.id, {
+          status: JobApplicationStatus.accepted,
+        });
+        expect(competitor).not.toBeNull();
+        expect('workRequest' in result && result.workRequest.id).toBe(
+          competitor!.id,
+        );
+        expect(lookup).toHaveBeenCalledTimes(2);
+      } finally {
+        lookup.mockRestore();
+      }
+      const requests = await requestsFor(app.id);
+      expect(requests.map((r) => r.id)).toEqual([competitor!.id]);
+      expect(
+        await prisma.workRequest.count({ where: { jobListingId: listing.id } }),
+      ).toBe(1);
+      expect(
+        (
+          await prisma.jobApplication.findUniqueOrThrow({
+            where: { id: app.id },
+          })
+        ).status,
+      ).toBe(JobApplicationStatus.accepted);
+    });
+
+    async function engagementAt(status: WorkEngagementStatus) {
+      const { sender, recipient, wr } = await direct();
+      const { engagement } = await repo.acceptWorkRequestTransactional({
+        workRequestId: wr.id,
+        actorId: recipient,
+        agreedTerms: terms('Race', 100),
+        eventType: WorkRequestEventType.accepted,
+        engagementSource: WorkEngagementSource.direct,
+        expectedStatus: WorkRequestStatus.pending,
+        expectedRevision: wr.revision,
+        requireSelectedApplication: false,
+      });
+      if (status !== WorkEngagementStatus.pending_payment) {
+        await prisma.workEngagement.update({
+          where: { id: engagement.id },
+          data: { status },
+        });
+      }
+      return { sender, recipient, wr, engagementId: engagement.id };
+    }
+    type Engaged = Awaited<ReturnType<typeof engagementAt>>;
+
+    async function attachTo(workRequestId: string, by: string, name = 'f.pdf') {
+      const file = await asset(by);
+      return repo.createWorkRequestAttachment({
+        id: randomUUID(),
+        workRequestId,
+        mediaAssetId: file.id,
+        uploadedByUserId: by,
+        originalFileName: name,
+        maxAttachments: MAX,
+      });
+    }
+
+    const liveAttachments = (workRequestId: string) =>
+      prisma.workRequestAttachment.findMany({
+        where: { workRequestId, deletedAt: null },
+        select: { id: true },
+      });
+
+    const FREEZES = [
+      {
+        label: 'delivery (in_progress → delivered)',
+        from: WorkEngagementStatus.in_progress,
+        to: WorkEngagementStatus.delivered,
+        run: (ctx: Engaged, note: string): Promise<unknown> =>
+          repo.transitionEngagement({
+            id: ctx.engagementId,
+            from: WorkEngagementStatus.in_progress,
+            to: WorkEngagementStatus.delivered,
+            actorId: ctx.recipient,
+            note,
+          }),
+      },
+      {
+        label: 'cancellation before payment (pending_payment → cancelled)',
+        from: WorkEngagementStatus.pending_payment,
+        to: WorkEngagementStatus.cancelled,
+        run: (ctx: Engaged, note: string): Promise<unknown> =>
+          repo.withdrawPendingPaymentTransactional({
+            workRequestId: ctx.wr.id,
+            engagementId: ctx.engagementId,
+            actorId: ctx.sender,
+            actorSide: 'sender',
+            note,
+          }),
+      },
+    ];
+
+    async function freezeEvents(
+      engagementId: string,
+      to: WorkEngagementStatus,
+    ) {
+      return prisma.engagementEvent.count({
+        where: { engagementId, toStatus: to },
+      });
+    }
+
+    it.each(FREEZES)(
+      'refuses an attachment that waits behind a committed $label',
+      async (f) => {
+        const ctx = await engagementAt(f.from);
+        const before = await attachTo(ctx.wr.id, ctx.sender);
+        const [froze, late] = await interleave(
+          () => f.run(ctx, 'race-hold'),
+          () => attachTo(ctx.wr.id, ctx.sender, 'late.pdf'),
+        );
+        expect(froze.status).toBe('fulfilled');
+        expect(late.status === 'rejected' && late.reason).toMatchObject({
+          status: 403,
+        });
+        expect((await liveAttachments(ctx.wr.id)).map((a) => a.id)).toEqual([
+          before.id,
+        ]);
+        const engagement = await prisma.workEngagement.findUniqueOrThrow({
+          where: { id: ctx.engagementId },
+        });
+        expect(engagement.status).toBe(f.to);
+        expect(await freezeEvents(ctx.engagementId, f.to)).toBe(1);
+        await expect(
+          repo.softDeleteWorkRequestAttachment({
+            workRequestId: ctx.wr.id,
+            attachmentId: before.id,
+            actorId: ctx.sender,
+          }),
+        ).rejects.toMatchObject({ status: 403 });
+      },
+    );
+
+    it.each(FREEZES)(
+      'lets an attachment that holds its locks first commit before a $label',
+      async (f) => {
+        const ctx = await engagementAt(f.from);
+        const [attached, froze] = await interleave(
+          () => attachTo(ctx.wr.id, ctx.sender, 'race-hold.pdf'),
+          () => f.run(ctx, ''),
+        );
+        expect(attached.status).toBe('fulfilled');
+        expect(froze.status).toBe('fulfilled');
+        expect(await liveAttachments(ctx.wr.id)).toHaveLength(1);
+        const engagement = await prisma.workEngagement.findUniqueOrThrow({
+          where: { id: ctx.engagementId },
+        });
+        expect(engagement.status).toBe(f.to);
+        expect(await freezeEvents(ctx.engagementId, f.to)).toBe(1);
+        await expect(
+          attachTo(ctx.wr.id, ctx.sender, 'after.pdf'),
+        ).rejects.toMatchObject({ status: 403 });
+      },
+    );
+
+    it('lets a waiting attachment through when the delivery it waited on rolls back', async () => {
+      const ctx = await engagementAt(WorkEngagementStatus.in_progress);
+      const [froze, attached] = await interleave(
+        () => FREEZES[0].run(ctx, 'race-fail'),
+        () => attachTo(ctx.wr.id, ctx.sender),
+      );
+      expect(froze.status).toBe('rejected');
+      expect(attached.status).toBe('fulfilled');
+      const engagement = await prisma.workEngagement.findUniqueOrThrow({
+        where: { id: ctx.engagementId },
+      });
+      expect(engagement.status).toBe(WorkEngagementStatus.in_progress);
+      expect(
+        await freezeEvents(ctx.engagementId, WorkEngagementStatus.delivered),
+      ).toBe(0);
+      expect(await liveAttachments(ctx.wr.id)).toHaveLength(1);
+    });
+
+    it('lets a waiting delivery through when the attachment it waited on rolls back', async () => {
+      const ctx = await engagementAt(WorkEngagementStatus.in_progress);
+      const [attached, froze] = await interleave(
+        () => attachTo(ctx.wr.id, ctx.sender, 'race-fail'),
+        () => FREEZES[0].run(ctx, ''),
+      );
+      expect(attached.status).toBe('rejected');
+      expect(froze.status).toBe('fulfilled');
+      expect(
+        await prisma.workRequestAttachment.count({
+          where: { workRequestId: ctx.wr.id },
+        }),
+      ).toBe(0);
+      const engagement = await prisma.workEngagement.findUniqueOrThrow({
+        where: { id: ctx.engagementId },
+      });
+      expect(engagement.status).toBe(WorkEngagementStatus.delivered);
+      expect(
+        await freezeEvents(ctx.engagementId, WorkEngagementStatus.delivered),
+      ).toBe(1);
+    });
+
+    it.each([
+      WorkEngagementStatus.delivered,
+      WorkEngagementStatus.disputed,
+      WorkEngagementStatus.completed,
+      WorkEngagementStatus.cancelled,
+    ])(
+      'refuses attachment changes while the engagement is %s',
+      async (status) => {
+        const ctx = await engagementAt(WorkEngagementStatus.in_progress);
+        const kept = await attachTo(ctx.wr.id, ctx.sender);
+        await prisma.workEngagement.update({
+          where: { id: ctx.engagementId },
+          data:
+            status === WorkEngagementStatus.completed
+              ? {
+                  status,
+                  completedAt: new Date(),
+                  reviewWindowClosesAt: new Date(Date.now() + 86_400_000),
+                }
+              : { status },
+        });
+        await expect(attachTo(ctx.wr.id, ctx.sender)).rejects.toMatchObject({
+          status: 403,
+        });
+        await expect(
+          repo.softDeleteWorkRequestAttachment({
+            workRequestId: ctx.wr.id,
+            attachmentId: kept.id,
+            actorId: ctx.sender,
+          }),
+        ).rejects.toMatchObject({ status: 403 });
+        expect((await liveAttachments(ctx.wr.id)).map((a) => a.id)).toEqual([
+          kept.id,
+        ]);
+      },
+    );
+
+    const closeRequest = (
+      kind: 'reject' | 'withdraw',
+      ctx: {
+        sender: string;
+        recipient: string;
+        wr: { id: string; revision: number };
+      },
+      note: string,
+    ) =>
+      repo.updateWorkRequest({
+        id: ctx.wr.id,
+        expectedRevision: ctx.wr.revision,
+        from: WorkRequestStatus.pending,
+        to:
+          kind === 'reject'
+            ? WorkRequestStatus.rejected
+            : WorkRequestStatus.withdrawn,
+        actorSide: kind === 'reject' ? 'recipient' : 'sender',
+        actorId: kind === 'reject' ? ctx.recipient : ctx.sender,
+        event: {
+          type:
+            kind === 'reject'
+              ? WorkRequestEventType.rejected
+              : WorkRequestEventType.withdrawn,
+          actorId: kind === 'reject' ? ctx.recipient : ctx.sender,
+          note,
+        },
+      });
+
+    it.each(['reject', 'withdraw'] as const)(
+      'keeps the attachment when a %s commits before a waiting removal',
+      async (kind) => {
+        const ctx = await direct();
+        const file = await attachTo(ctx.wr.id, ctx.sender);
+        const [closed, removed] = await interleave(
+          () => closeRequest(kind, ctx, 'race-hold'),
+          () =>
+            repo.softDeleteWorkRequestAttachment({
+              workRequestId: ctx.wr.id,
+              attachmentId: file.id,
+              actorId: ctx.sender,
+            }),
+        );
+        expect(closed.status).toBe('fulfilled');
+        expect(removed.status === 'rejected' && removed.reason).toMatchObject({
+          status: 403,
+        });
+        expect((await liveAttachments(ctx.wr.id)).map((a) => a.id)).toEqual([
+          file.id,
+        ]);
+        expect(await terminalEvents(ctx.wr.id)).toBe(1);
+      },
+    );
+
+    it.each(['reject', 'withdraw'] as const)(
+      'lets a removal that holds its locks first commit before a %s',
+      async (kind) => {
+        const ctx = await direct();
+        const file = await attachTo(ctx.wr.id, ctx.sender, 'race-hold.pdf');
+        const [removed, closed] = await interleave(
+          () =>
+            repo.softDeleteWorkRequestAttachment({
+              workRequestId: ctx.wr.id,
+              attachmentId: file.id,
+              actorId: ctx.sender,
+            }),
+          () => closeRequest(kind, ctx, ''),
+        );
+        expect(removed.status).toBe('fulfilled');
+        expect(closed.status).toBe('fulfilled');
+        expect(await liveAttachments(ctx.wr.id)).toHaveLength(0);
+        const row = await prisma.workRequest.findUniqueOrThrow({
+          where: { id: ctx.wr.id },
+        });
+        expect(row.status).toBe(
+          kind === 'reject'
+            ? WorkRequestStatus.rejected
+            : WorkRequestStatus.withdrawn,
+        );
+        expect(await terminalEvents(ctx.wr.id)).toBe(1);
+      },
+    );
+
+    const sweep = (p: Awaited<ReturnType<typeof posting>>, note: string) =>
+      repo.rejectOpenWorkRequestsForListing({
+        listingId: p.listing.id,
+        actorId: p.owner,
+        note,
+        expectedStatus: JobListingStatus.open,
+        listing: { status: JobListingStatus.closed },
+      });
+
+    async function sweptState(p: Awaited<ReturnType<typeof posting>>) {
+      const row = await prisma.workRequest.findUniqueOrThrow({
+        where: { id: p.wr.id },
+      });
+      expect(row.status).toBe(WorkRequestStatus.rejected);
+      expect(
+        await applicationEvents(p.wr.id, WorkRequestEventType.listing_closed),
+      ).toBe(1);
+      expect(await terminalEvents(p.wr.id)).toBe(0);
+      expect(
+        (
+          await prisma.jobListing.findUniqueOrThrow({
+            where: { id: p.listing.id },
+          })
+        ).status,
+      ).toBe(JobListingStatus.closed);
+    }
+
+    it('keeps the attachment when a listing-close sweep commits before a waiting removal', async () => {
+      const p = await posting();
+      const file = await attachTo(p.wr.id, p.applicant);
+      const [swept, removed] = await interleave(
+        () => sweep(p, 'race-hold'),
+        () =>
+          repo.softDeleteWorkRequestAttachment({
+            workRequestId: p.wr.id,
+            attachmentId: file.id,
+            actorId: p.applicant,
+          }),
+      );
+      expect(swept.status === 'fulfilled' && swept.value).toBe(1);
+      expect(removed.status === 'rejected' && removed.reason).toMatchObject({
+        status: 403,
+      });
+      expect((await liveAttachments(p.wr.id)).map((a) => a.id)).toEqual([
+        file.id,
+      ]);
+      await sweptState(p);
+    });
+
+    it('lets a removal that holds its locks first commit before a listing-close sweep', async () => {
+      const p = await posting();
+      const file = await attachTo(p.wr.id, p.applicant, 'race-hold.pdf');
+      const [removed, swept] = await interleave(
+        () =>
+          repo.softDeleteWorkRequestAttachment({
+            workRequestId: p.wr.id,
+            attachmentId: file.id,
+            actorId: p.applicant,
+          }),
+        () => sweep(p, 'Listing closed'),
+      );
+      expect(removed.status).toBe('fulfilled');
+      expect(swept.status === 'fulfilled' && swept.value).toBe(1);
+      expect(await liveAttachments(p.wr.id)).toHaveLength(0);
+      await sweptState(p);
+    });
+
+    async function filledTo(count: number) {
+      const { sender, wr } = await direct();
+      const existing = [];
+      for (let i = 0; i < count; i++)
+        existing.push(
+          await attachTo(wr.id, sender, i === 0 ? 'race-hold.pdf' : 'f.pdf'),
+        );
+      return { sender, wr, existing };
+    }
+
+    const removeFrom = (
+      ctx: { sender: string; wr: { id: string } },
+      attachmentId: string,
+    ) =>
+      repo.softDeleteWorkRequestAttachment({
+        workRequestId: ctx.wr.id,
+        attachmentId,
+        actorId: ctx.sender,
+      });
+
+    it('lets an addition at the cap use the slot freed by a removal it waited behind', async () => {
+      const ctx = await filledTo(MAX);
+      const [removed, added] = await interleave(
+        () => removeFrom(ctx, ctx.existing[0].id),
+        () => attachTo(ctx.wr.id, ctx.sender),
+      );
+      expect(removed.status).toBe('fulfilled');
+      expect(added.status).toBe('fulfilled');
+      const live = (await liveAttachments(ctx.wr.id)).map((a) => a.id);
+      expect(live).toHaveLength(MAX);
+      expect(live).not.toContain(ctx.existing[0].id);
+    });
+
+    it('refuses an addition that waited behind another addition taking the last slot', async () => {
+      const ctx = await filledTo(MAX - 1);
+      const [first, second] = await interleave(
+        () => attachTo(ctx.wr.id, ctx.sender, 'race-hold.pdf'),
+        () => attachTo(ctx.wr.id, ctx.sender),
+      );
+      expect(first.status).toBe('fulfilled');
+      expect(second.status === 'rejected' && second.reason).toMatchObject({
+        status: 400,
+      });
+      expect(await liveAttachments(ctx.wr.id)).toHaveLength(MAX);
+      expect(
+        await prisma.workRequestAttachment.count({
+          where: { workRequestId: ctx.wr.id },
+        }),
+      ).toBe(MAX);
+    });
+
+    it('applies a removal that waited behind the addition taking the last slot', async () => {
+      const ctx = await filledTo(MAX - 1);
+      const [added, removed] = await interleave(
+        () => attachTo(ctx.wr.id, ctx.sender, 'race-hold.pdf'),
+        () => removeFrom(ctx, ctx.existing[1].id),
+      );
+      expect(added.status).toBe('fulfilled');
+      expect(removed.status).toBe('fulfilled');
+      const live = (await liveAttachments(ctx.wr.id)).map((a) => a.id);
+      expect(live).toHaveLength(MAX - 1);
+      expect(live).not.toContain(ctx.existing[1].id);
+    });
+
+    it('keeps a burst of concurrent additions and removals within the cap with an exact final count', async () => {
+      for (let round = 0; round < 3; round++) {
+        const { sender, wr } = await direct();
+        const existing = [];
+        for (let i = 0; i < MAX; i++)
+          existing.push(await attachTo(wr.id, sender));
+        const additions = await Promise.all(
+          Array.from({ length: 5 }, () => asset(sender)),
+        );
+        const removing = existing.slice(0, 3);
+        const results = await Promise.allSettled([
+          ...removing.map((a) =>
+            repo.softDeleteWorkRequestAttachment({
+              workRequestId: wr.id,
+              attachmentId: a.id,
+              actorId: sender,
+            }),
+          ),
+          ...additions.map((a) =>
+            repo.createWorkRequestAttachment({
+              id: randomUUID(),
+              workRequestId: wr.id,
+              mediaAssetId: a.id,
+              uploadedByUserId: sender,
+              originalFileName: 'f.pdf',
+              maxAttachments: MAX,
+            }),
+          ),
+        ]);
+        const removals = results.slice(0, removing.length);
+        const adds = results.slice(removing.length);
+        expect(removals.every((r) => r.status === 'fulfilled')).toBe(true);
+        const added = adds.filter((r) => r.status === 'fulfilled').length;
+        for (const r of adds) {
+          if (r.status === 'rejected')
+            expect(r.reason).toMatchObject({ status: 400 });
+        }
+        expect(added).toBeLessThanOrEqual(removing.length);
+        const live = await liveAttachments(wr.id);
+        expect(live).toHaveLength(MAX - removing.length + added);
+        expect(live.length).toBeLessThanOrEqual(MAX);
+        expect(
+          await prisma.workRequestAttachment.count({
+            where: {
+              workRequestId: wr.id,
+              id: { in: removing.map((a) => a.id) },
+              deletedAt: { not: null },
+            },
+          }),
+        ).toBe(removing.length);
+      }
+    });
   });
 });

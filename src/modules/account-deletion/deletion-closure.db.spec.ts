@@ -3,19 +3,31 @@ import { DeletionCleanupRunner } from './deletion-cleanup.runner';
 import { DeletionClosureService } from './deletion-closure.service';
 import { DeletionEligibilityService } from './deletion-eligibility.service';
 import { refuseNewObligation } from './deletion-obligation';
+import { REVIEW_WINDOW_MS } from '../reviews/review-window';
+
+/** Completed engagements must carry both timestamps (work_engagements_completed_timestamps_check). */
+function completedTimestamps(completedAt = new Date()) {
+  return { completedAt, reviewWindowClosesAt: new Date(completedAt.getTime() + REVIEW_WINDOW_MS) };
+}
 
 const databaseUrl = localClosureDatabaseUrl(process.env.DELETION_CLOSURE_DATABASE_URL);
 
 function localClosureDatabaseUrl(value: string | undefined): string | undefined {
   if (!value) return undefined;
   let hostname = '';
+  let database = '';
   try {
-    hostname = new URL(value).hostname;
+    const parsed = new URL(value);
+    hostname = parsed.hostname;
+    database = parsed.pathname.replace(/^\//, '');
   } catch {
     throw new Error('DELETION_CLOSURE_DATABASE_URL is not a valid database URL.');
   }
   if (hostname !== '127.0.0.1' && hostname !== 'localhost') {
     throw new Error('DELETION_CLOSURE_DATABASE_URL must point at a local disposable database.');
+  }
+  if (!/(race|test|tests|suites?|disposable|scratch)$/i.test(database)) {
+    throw new Error('DELETION_CLOSURE_DATABASE_URL must name a disposable database (…_test, …_race, …_suites).');
   }
   return value;
 }
@@ -62,8 +74,12 @@ describe('account closure on disposable postgres', () => {
   });
 
   afterAll(async () => {
-    await prisma.$executeRawUnsafe(`DROP TRIGGER IF EXISTS account_deletion_audit_fail ON staff_audit_events`);
-    await prisma.$disconnect();
+    try {
+      await prisma.$executeRawUnsafe(`DROP TRIGGER IF EXISTS account_deletion_audit_fail ON staff_audit_events`);
+    } finally {
+      await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS account_deletion_audit_fail() CASCADE');
+      await prisma.$disconnect();
+    }
   });
 
   async function person(status: 'ACTIVE' | 'SUSPENDED' = 'ACTIVE') {
@@ -111,7 +127,7 @@ describe('account closure on disposable postgres', () => {
         title: 'Finished work',
         status: 'completed',
         source: 'direct',
-        completedAt: new Date(),
+        ...completedTimestamps(),
       },
     });
     const review = await prisma.engagementReview.create({
@@ -219,11 +235,20 @@ describe('account closure on disposable postgres', () => {
     });
     expect(reborn.id).not.toBe(subject.id);
 
-    await runner.runOnce();
-    await runner.runOnce();
-    await runner.runOnce();
-    expect(deletedAuth).toEqual([subject.id]);
-    expect(removed).toEqual([`avatars/${subject.id}/avatar.jpg`]);
+    // runOnce claims the oldest due task database-wide; drain everything due now.
+    const now = new Date();
+    const due = await prisma.accountDeletionCleanupTask.count({
+      where: { status: 'pending', OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] },
+    });
+    for (let pass = 0; pass < due; pass += 1) await runner.runOnce();
+    const subjectTasks = await prisma.accountDeletionCleanupTask.findMany({
+      where: { userId: subject.id, kind: { in: ['auth_user', 'storage_object'] } },
+    });
+    expect(subjectTasks.map((task) => task.status)).toEqual(['succeeded', 'succeeded']);
+    expect(deletedAuth.filter((id) => id === subject.id)).toEqual([subject.id]);
+    expect(deletedAuth).not.toContain(reborn.id);
+    expect(removed.filter((key) => key.includes(subject.id))).toEqual([`avatars/${subject.id}/avatar.jpg`]);
+    expect(removed).not.toContain(`chat/${kept.objectKey}`);
     const emailTask = await prisma.accountDeletionCleanupTask.findFirstOrThrow({
       where: { userId: subject.id, kind: 'completion_email' },
     });
@@ -248,7 +273,7 @@ describe('account closure on disposable postgres', () => {
       response: expect.objectContaining({ code: 'DELETION_BLOCKED' }) as object,
     });
     expect((await prisma.user.findUniqueOrThrow({ where: { id: subject.id } })).deletedAt).toBeNull();
-    await prisma.workEngagement.update({ where: { id: blocked.id }, data: { status: 'completed' } });
+    await prisma.workEngagement.update({ where: { id: blocked.id }, data: { status: 'completed', ...completedTimestamps() } });
     await prisma.payment.create({
       data: {
         engagementId: blocked.id,
@@ -349,7 +374,7 @@ describe('account closure on disposable postgres', () => {
       },
     });
     const engagement = await prisma.workEngagement.create({
-      data: { clientId: subject.id, providerId: (await person()).id, title: 'Paid', status: 'completed', source: 'direct' },
+      data: { clientId: subject.id, providerId: (await person()).id, title: 'Paid', status: 'completed', source: 'direct', ...completedTimestamps() },
     });
     const payment = await prisma.payment.create({
       data: {
@@ -464,6 +489,7 @@ describe('account closure on disposable postgres', () => {
         title: 'Finished service work',
         status: 'completed',
         source: 'service_request',
+        ...completedTimestamps(),
       },
     });
     const freeService = await prisma.serviceOffering.create({
@@ -547,7 +573,7 @@ describe('account closure on disposable postgres', () => {
         title: 'Shared history',
         status: 'completed',
         source: 'direct',
-        completedAt: new Date(),
+        ...completedTimestamps(),
       },
     });
     const payment = await prisma.payment.create({

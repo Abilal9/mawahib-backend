@@ -300,4 +300,115 @@ describe('staff closure transaction', () => {
     expect(engagement.status).toBe('disputed');
     expect(engagement.staffClosedAt).toBeNull();
   });
+
+  it('rejects the same engagement-close key when the reason or reference changes', async () => {
+    const clientId = crypto.randomUUID();
+    const providerId = crypto.randomUUID();
+    const engagementId = crypto.randomUUID();
+    const staffSubject = crypto.randomUUID();
+    await prisma.user.create({ data: { id: clientId, email: `${clientId}@closure.test`, accountType: 'business', displayName: 'Client', username: `c${clientId.slice(0, 12)}` } });
+    await prisma.user.create({ data: { id: providerId, email: `${providerId}@closure.test`, accountType: 'talent', displayName: 'Provider', username: `p${providerId.slice(0, 12)}` } });
+    await prisma.workEngagement.create({ data: { id: engagementId, clientId, providerId, title: 'Stalled work', status: 'in_progress', source: 'direct' } });
+    await prisma.staffMember.create({ data: { issuer: 'https://staff.example/auth/v1', subjectId: staffSubject, status: 'active' } });
+    const actor = { issuer: 'https://staff.example/auth/v1', subjectId: staffSubject };
+    const key = crypto.randomUUID();
+    await actions.closeFromEngagement(engagementId, actor, {
+      reason: 'Support asked Mawahib to end this stalled engagement.',
+      expectedEngagementStatus: 'in_progress',
+      confirmedTitle: 'Stalled work',
+      idempotencyKey: key,
+      initiation: { category: 'support_request', reference: 'desk-14' },
+      financialFollowUpRequired: false,
+    });
+    await expect(actions.closeFromEngagement(engagementId, actor, {
+      reason: 'A different reason with the same key.',
+      expectedEngagementStatus: 'in_progress',
+      confirmedTitle: 'Stalled work',
+      idempotencyKey: key,
+      initiation: { category: 'support_request', reference: 'desk-99' },
+      financialFollowUpRequired: false,
+    })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'IDEMPOTENCY_KEY_REUSED' }) as object });
+    expect(await prisma.engagementEvent.count({ where: { engagementId, note: 'Closed by Mawahib' } })).toBe(1);
+  });
+
+  it('rejects a second staff member closing an already closed engagement', async () => {
+    const clientId = crypto.randomUUID();
+    const providerId = crypto.randomUUID();
+    const engagementId = crypto.randomUUID();
+    const firstSubject = crypto.randomUUID();
+    const secondSubject = crypto.randomUUID();
+    await prisma.user.create({ data: { id: clientId, email: `${clientId}@closure.test`, accountType: 'business', displayName: 'Client', username: `c${clientId.slice(0, 12)}` } });
+    await prisma.user.create({ data: { id: providerId, email: `${providerId}@closure.test`, accountType: 'talent', displayName: 'Provider', username: `p${providerId.slice(0, 12)}` } });
+    await prisma.workEngagement.create({ data: { id: engagementId, clientId, providerId, title: 'Stalled work', status: 'in_progress', source: 'direct' } });
+    await prisma.staffMember.create({ data: { issuer: 'https://staff.example/auth/v1', subjectId: firstSubject, status: 'active' } });
+    await prisma.staffMember.create({ data: { issuer: 'https://staff.example/auth/v1', subjectId: secondSubject, status: 'active' } });
+    await actions.closeFromEngagement(engagementId, {
+      issuer: 'https://staff.example/auth/v1',
+      subjectId: firstSubject,
+    }, {
+      reason: 'First operator closed the work.',
+      expectedEngagementStatus: 'in_progress',
+      confirmedTitle: 'Stalled work',
+      idempotencyKey: crypto.randomUUID(),
+      initiation: { category: 'staff_observation' },
+      financialFollowUpRequired: false,
+    });
+    await expect(actions.closeFromEngagement(engagementId, {
+      issuer: 'https://staff.example/auth/v1',
+      subjectId: secondSubject,
+    }, {
+      reason: 'Second operator tries a different key.',
+      expectedEngagementStatus: 'cancelled',
+      confirmedTitle: 'Stalled work',
+      idempotencyKey: crypto.randomUUID(),
+      initiation: { category: 'staff_observation' },
+      financialFollowUpRequired: false,
+    })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'ENGAGEMENT_ALREADY_CLOSED' }) as object });
+  });
+
+  it('rejects follow-up with the same key and a different note', async () => {
+    const clientId = crypto.randomUUID();
+    const providerId = crypto.randomUUID();
+    const engagementId = crypto.randomUUID();
+    const staffSubject = crypto.randomUUID();
+    await prisma.user.create({ data: { id: clientId, email: `${clientId}@closure.test`, accountType: 'business', displayName: 'Client', username: `c${clientId.slice(0, 12)}` } });
+    await prisma.user.create({ data: { id: providerId, email: `${providerId}@closure.test`, accountType: 'talent', displayName: 'Provider', username: `p${providerId.slice(0, 12)}` } });
+    await prisma.workEngagement.create({ data: { id: engagementId, clientId, providerId, title: 'Stalled work', status: 'in_progress', source: 'direct' } });
+    await prisma.payment.create({
+      data: {
+        engagementId,
+        payerUserId: clientId,
+        payeeUserId: providerId,
+        amount: '40.00',
+        currency: 'SAR',
+        method: 'card',
+        provider: 'mock',
+        status: 'succeeded',
+        providerReference: 'mock_ref',
+        idempotencyKey: crypto.randomUUID(),
+        settlementKey: engagementId,
+      },
+    });
+    await prisma.staffMember.create({ data: { issuer: 'https://staff.example/auth/v1', subjectId: staffSubject, status: 'active' } });
+    const actor = { issuer: 'https://staff.example/auth/v1', subjectId: staffSubject };
+    await actions.closeFromEngagement(engagementId, actor, {
+      reason: 'Support asked Mawahib to end this stalled engagement.',
+      expectedEngagementStatus: 'in_progress',
+      confirmedTitle: 'Stalled work',
+      idempotencyKey: crypto.randomUUID(),
+      initiation: { category: 'support_request', reference: 'desk-14' },
+      financialFollowUpRequired: true,
+    });
+    const followKey = crypto.randomUUID();
+    await actions.recordFinancialFollowUp(engagementId, actor, {
+      outcome: 'no_real_funds',
+      note: 'The succeeded payment was simulated. No real funds moved.',
+      idempotencyKey: followKey,
+    });
+    await expect(actions.recordFinancialFollowUp(engagementId, actor, {
+      outcome: 'no_real_funds',
+      note: 'A different follow-up note with the same key.',
+      idempotencyKey: followKey,
+    })).rejects.toMatchObject({ response: expect.objectContaining({ code: 'FOLLOW_UP_ALREADY_RECORDED' }) as object });
+  });
 });

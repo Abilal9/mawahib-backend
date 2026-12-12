@@ -358,7 +358,7 @@ describe('staff closure transaction', () => {
       subjectId: secondSubject,
     }, {
       reason: 'Second operator tries a different key.',
-      expectedEngagementStatus: 'cancelled',
+      expectedEngagementStatus: 'in_progress',
       confirmedTitle: 'Stalled work',
       idempotencyKey: crypto.randomUUID(),
       initiation: { category: 'staff_observation' },
